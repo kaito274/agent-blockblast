@@ -74,6 +74,8 @@ class TrainingWindowTests(unittest.TestCase):
                 self.assertEqual(view.screen.get_size(), SIZE)
                 self.assertEqual(tuple(view.screen.get_at((0, 0)))[:3], tuple(pygame.Color(BG))[:3])
                 self.assertEqual(list(view.scores), [(1, trace[-1].result.observation.score)])
+                self.assertEqual((view.run_min_score, view.run_max_score),
+                                 (trace[-1].result.observation.score, trace[-1].result.observation.score))
                 self.assertEqual(view.frame.weights, trace[-1].weights)
                 view.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_SPACE))
                 self.assertTrue(view.paused)

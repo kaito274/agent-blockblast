@@ -114,6 +114,8 @@ class DashboardGuiTests(unittest.TestCase):
                     break
             self.assertTrue(live.saved)
             self.assertTrue(live.error_text(live.frame).startswith('SARSA error'))
+            final_score = live.frame.result.observation.score
+            self.assertEqual((live.run_min_score, live.run_max_score), (final_score, final_score))
             saved = json.loads((self.models / 'gui-sarsa.json').read_text())
             self.assertEqual(saved['metadata']['algorithm'], 'sarsa')
             self.assertEqual(saved['metadata']['alpha_count_c'], 5.0)

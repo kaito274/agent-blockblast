@@ -21,6 +21,8 @@ class TrainingWindow:
         self.frame = None
         self.active = self.paused = self.step_requested = self.saved = False
         self.scores = deque(maxlen=GRAPH_COUNT)
+        self.run_min_score = None
+        self.run_max_score = None
         self.board_colors = {}
         self.placed, self.cleared = set(), set()
 
@@ -62,7 +64,10 @@ class TrainingWindow:
         for point in self.cleared:
             self.board_colors.pop(point, None)
         if frame.episode_ended:
-            self.scores.append((frame.episode, frame.result.observation.score))
+            score = frame.result.observation.score
+            self.scores.append((frame.episode, score))
+            self.run_min_score = score if self.run_min_score is None else min(self.run_min_score, score)
+            self.run_max_score = score if self.run_max_score is None else max(self.run_max_score, score)
 
     def handle(self, event):
         if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
@@ -223,6 +228,8 @@ class TrainingWindow:
         if not self.scores:
             self.text('A point is added at the end of each episode.', 420, 582, 'body', MUTED)
             return
+        self.text(f'Min {self.run_min_score:,}  ·  Max {self.run_max_score:,}',
+                  1008, 547, 'small', GOLD, right=True)
         values = list(self.scores)
         top = max(1, max(score for _, score in values))
         left, right, y0, y1 = 480, 1008, 576, 625

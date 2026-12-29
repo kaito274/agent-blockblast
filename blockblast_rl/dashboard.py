@@ -737,6 +737,8 @@ class LiveTrainingView:
         self.saved = False
         self.elapsed = 0
         self.scores = deque(maxlen=GRAPH_COUNT)
+        self.run_min_score = None
+        self.run_max_score = None
         self.board_colors = {}
         self.placed, self.cleared = set(), set()
         self.buttons = {
@@ -770,7 +772,10 @@ class LiveTrainingView:
         for pt in self.cleared:
             self.board_colors.pop(pt, None)
         if frame.episode_ended:
-            self.scores.append((frame.episode, frame.result.observation.score))
+            score = frame.result.observation.score
+            self.scores.append((frame.episode, score))
+            self.run_min_score = score if self.run_min_score is None else min(self.run_min_score, score)
+            self.run_max_score = score if self.run_max_score is None else max(self.run_max_score, score)
 
     def _advance_one(self):
         if self.saved:
@@ -1005,6 +1010,9 @@ class LiveTrainingView:
         if not self.scores:
             draw_text(screen, fonts['body'], 'A point is added at the end of each episode.', 420, 582, MUTED)
             return
+        draw_text(screen, fonts['small'],
+                  f'Run min {self.run_min_score:,}  ·  Run max {self.run_max_score:,}',
+                  1008, 547, GOLD, right=True)
         values = list(self.scores)
         top = max(1, max(score for _, score in values))
         left, right, y0, y1 = 480, 1008, 576, 625
