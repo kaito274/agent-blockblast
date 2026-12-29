@@ -1437,8 +1437,11 @@ class SolverView:
                 else:
                     self.app.open_menu()
                 return True
-            if self.mode == 'edit' and event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-                self.run_solve()
+            if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                if self.mode == 'edit':
+                    self.run_solve()
+                else:
+                    self.apply_final_board_for_next_turn()
                 return True
         elif self.mode == 'edit':
             if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
@@ -1624,7 +1627,7 @@ class SolverView:
                   'Orange = placed piece  ·  Blue = existing blocks  ·  Gold outline = cleared line(s)',
                   SIZE[0] // 2, 528, MUTED, center=True)
 
-        draw_button(screen, fonts['body'], self.result_buttons['next_turn'], 'Next Turn (Keep Board)',
+        draw_button(screen, fonts['body'], self.result_buttons['next_turn'], 'Next Turn [Enter]',
                     accent=True, hover=self.result_buttons['next_turn'].collidepoint(mouse))
         draw_button(screen, fonts['body'], self.result_buttons['edit'], 'Edit Board',
                     hover=self.result_buttons['edit'].collidepoint(mouse))

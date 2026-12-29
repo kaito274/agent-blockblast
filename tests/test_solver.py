@@ -65,6 +65,7 @@ class SolverGuiTests(unittest.TestCase):
                     # Paint a row with 6 cells and a 1x2 figure -> clears 1 line
                     for c in range(6):
                         view.board[0][c] = 1
+                    view.board[7][7] = 1  # An unrelated cell survives the clear.
                     view.figures[0][0][0] = 1
                     view.figures[0][0][1] = 1
                     app.draw()
@@ -74,9 +75,10 @@ class SolverGuiTests(unittest.TestCase):
                     self.assertEqual(view.result.total_lines, 1)
                     app.draw()
                     # Next turn carries final cleared board into editor and clears figures
-                    view.apply_final_board_for_next_turn()
+                    app.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
                     self.assertEqual(view.mode, 'edit')
-                    self.assertEqual(sum(sum(r) for r in view.board), 0)
+                    self.assertEqual(sum(sum(r) for r in view.board), 1)
+                    self.assertEqual(view.board[7][7], 1)
                     self.assertEqual(sum(sum(r) for r in view.figures[0]), 0)
                     # Unsolvable ("You are cooked!") draws cleanly
                     view.board = [[1] * 8 for _ in range(8)]
@@ -84,6 +86,9 @@ class SolverGuiTests(unittest.TestCase):
                     view.run_solve()
                     self.assertFalse(view.result.solvable)
                     app.draw()
+                    app.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_KP_ENTER))
+                    self.assertEqual(view.mode, 'result')
+                    self.assertFalse(view.result.solvable)
                 finally:
                     pygame.quit()
 
