@@ -15,7 +15,7 @@ Open a terminal in this folder. Training and headless evaluation need only Pytho
 This opens **Block Blast — RL Studio** with a main menu for everything in one window:
 - **1 · Human Play:** Play Block Blast yourself with mouse placement, live ghost previews, and combo scoring (`1`–`3` to pick a tray piece, `R` restart, `N` new seed, `Esc` menu).
 - **2 · Train Model:** Configure **Normal Options** (agent name, checkpoint mode including Auto/Scratch/Resume/Fork, algorithm `TD`/`SARSA`, episodes/steps budget, live delay) and collapsible **Advanced Options** (alpha, visit decay `C`, gamma, reward scale, epsilon start/end/decay, max steps, training seed — all pre-filled with defaults), watch live weights/errors/scores, fast-forward with `F`, and jump straight into watching the saved model play.
-- **3 · Use Existing Model:** Pick any saved checkpoint from `models/`, set seed/delay/max-steps (and optional tray lookahead), and watch it play with Pause, Step, Restart, Next Seed, and speed controls.
+- **3 · Use Existing Model:** Pick a checkpoint, set the seed, delay, and optional tray lookahead, then watch it play. Toggle **Limit: Off** next to **Max moves per game** to play until game over, or keep the default 300-move cap. CLI playback also accepts `--no-move-limit`. Training and evaluation limits are unchanged.
 - **4 · Board Solver:** Paint any custom 8×8 board and draw up to 3 custom figures (5×5 grids), choose a trained model or built-in heuristic, and click **Solve** to get step-by-step placement instructions (with cleared lines highlighted, next-round piece survival count out of 40 shapes, **"You are cooked!"** detection when unsolvable, and one-click **Next Turn** board carry-over).
 
 ### Watch the pretrained model directly from the CLI

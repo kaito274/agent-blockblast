@@ -1044,11 +1044,13 @@ class ModelSelectView:
         self.models = list_models(self.app.models_dir)
         self.selected = 0
         self.tray_search = False
+        self.limit_enabled = True
+        self.limit_button = pygame.Rect(788, 318, 182, 36)
         self.error = ''
         self.fields = {
             'seed': TextField('Starting seed', '101', (650, 178, 320, 36), allowed='0123456789-', max_len=10),
             'delay': TextField('Delay (seconds / move)', '0.35', (650, 248, 320, 36), allowed='0123456789.', max_len=8),
-            'max_steps': TextField('Max moves per game', '300', (650, 318, 320, 36), allowed='0123456789', max_len=8),
+            'max_steps': TextField('Max moves per game', '300', (650, 318, 126, 36), allowed='0123456789', max_len=8),
         }
         self.tray_buttons = {
             False: pygame.Rect(650, 388, 154, 36),
@@ -1070,12 +1072,20 @@ class ModelSelectView:
         try:
             seed = int(self.fields['seed'].value.strip())
             delay = float(self.fields['delay'].value.strip())
-            max_steps = int(self.fields['max_steps'].value.strip())
-            if not math.isfinite(delay) or delay < 0 or max_steps < 1:
+            if not math.isfinite(delay) or delay < 0:
                 raise ValueError
         except ValueError:
-            self.error = 'Enter a valid integer seed, nonnegative delay, and positive max moves.'
+            self.error = 'Enter an integer seed and nonnegative delay.'
             return
+        max_steps = None
+        if self.limit_enabled:
+            try:
+                max_steps = int(self.fields['max_steps'].value.strip())
+                if max_steps < 1:
+                    raise ValueError
+            except ValueError:
+                self.error = 'Enter a positive move limit or turn it off.'
+                return
         self.error = ''
         info = self.models[self.selected]
         self.app.open_ai_play(info.path, seed=seed, delay=delay, max_steps=max_steps, tray_search=self.tray_search)
@@ -1101,7 +1111,15 @@ class ModelSelectView:
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
             pos = event.pos
             clicked = None
+            if self.limit_button.collidepoint(pos):
+                self.limit_enabled = not self.limit_enabled
+                self.error = ''
+                for f in self.fields.values():
+                    f.focused = False
+                return True
             for f in self.fields.values():
+                if f is self.fields['max_steps'] and not self.limit_enabled:
+                    continue
                 if f.rect.collidepoint(pos):
                     clicked = f
             for f in self.fields.values():
@@ -1151,8 +1169,15 @@ class ModelSelectView:
 
         pygame.draw.rect(screen, PANEL, (624, 104, 390, 520), border_radius=14)
         draw_text(screen, fonts['small'], 'PLAYBACK SETTINGS', 650, 118, GOLD)
-        for f in self.fields.values():
-            f.draw(screen, fonts)
+        for key, field in self.fields.items():
+            if key == 'max_steps' and not self.limit_enabled:
+                draw_text(screen, fonts['small'], field.label, field.rect.x, field.rect.y - 20, MUTED)
+                pygame.draw.rect(screen, BOARD, field.rect, border_radius=6)
+                draw_text(screen, fonts['body'], 'Unlimited', field.rect.x + 10, field.rect.y + 8, MUTED)
+            else:
+                field.draw(screen, fonts)
+        draw_button(screen, fonts['small'], self.limit_button, 'Limit: On' if self.limit_enabled else 'Limit: Off',
+                    active=self.limit_enabled, hover=self.limit_button.collidepoint(mouse))
         draw_text(screen, fonts['small'], 'Tray lookahead (2–3 ply beam search)', 650, 368, MUTED)
         for key, label in ((False, 'Off (1-step)'), (True, 'On (tray)')):
             rect = self.tray_buttons[key]

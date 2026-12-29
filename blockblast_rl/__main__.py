@@ -96,9 +96,13 @@ def command_parser():
     for action in (play, evaluate):
         action.add_argument('--seed', type=int, default=101, help='first game seed')
         action.add_argument('--games', type=positive, default=1 if action is play else 20)
-        action.add_argument('--max-steps', type=positive, default=300, help='per-game move cap')
         action.add_argument('--tray-search', action='store_true',
                             help='plan across remaining pieces in the current tray using beam search')
+    play_limit = play.add_mutually_exclusive_group()
+    play_limit.add_argument('--max-steps', type=positive, default=300, help='per-game move cap (default: 300)')
+    play_limit.add_argument('--no-move-limit', dest='max_steps', action='store_const', const=None,
+                            help='play until game over without a move cap')
+    evaluate.add_argument('--max-steps', type=positive, default=300, help='per-game move cap')
     play.add_argument('--headless', action='store_true', help='play without opening a window')
     play.add_argument('--watch', action='store_true', help='show each move in the terminal instead of opening a window')
     play.add_argument('--delay', type=float, default=0.45, help='seconds between visible moves')

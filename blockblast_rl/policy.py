@@ -176,15 +176,11 @@ class Episode:
     terminated: bool
 
 
-def _positive(max_steps):
-    if max_steps < 1:
-        raise ValueError('max_steps must be positive')
-
-
 class EpisodePlayer:
     """Incremental, read-only policy evaluation shared by both viewers."""
     def __init__(self, policy, seed, max_steps=500, tray_search=False):
-        _positive(max_steps)
+        if max_steps is not None and max_steps < 1:
+            raise ValueError('max_steps must be positive or None')
         self.policy, self.max_steps, self.tray_search = policy, max_steps, tray_search
         self.env, self.rng = Environment(seed), Random(seed)
         self.observation = self.env.observation()
@@ -192,7 +188,7 @@ class EpisodePlayer:
 
     @property
     def done(self):
-        return self.terminated or self.steps >= self.max_steps
+        return self.terminated or (self.max_steps is not None and self.steps >= self.max_steps)
 
     def choose(self):
         if self.done:

@@ -11,6 +11,11 @@ from blockblast_rl.policy import LinearPolicy
 
 
 class DashboardCliTests(unittest.TestCase):
+    def test_play_can_explicitly_disable_the_limit(self):
+        args = cli.command_parser().parse_args(['play', '--no-move-limit'])
+        self.assertIsNone(args.max_steps)
+        self.assertEqual(cli.command_parser().parse_args(['evaluate']).max_steps, 300)
+
     def test_default_and_gui_subcommand_launch_dashboard(self):
         called = []
         with patch.object(cli, 'load_dashboard', return_value=called.append):
@@ -74,6 +79,36 @@ class DashboardGuiTests(unittest.TestCase):
             app.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
             # Esc from Menu quits
             self.assertFalse(app.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE)))
+
+        self._run_with_dummy_display(check)
+
+    def test_playback_move_limit_toggle(self):
+        def check(app, pygame):
+            app.open_model_select()
+            setup = app.view
+            setup.fields['max_steps'].value = '1'
+
+            def click(rect):
+                app.handle(pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=rect.center))
+
+            click(setup.limit_button)
+            setup.draw(app.screen, app.fonts)
+            click(setup.buttons['watch'])
+            unlimited = app.view
+            self.assertIsNone(unlimited.max_steps)
+            while not unlimited.player.done:
+                unlimited.step()
+            self.assertTrue(unlimited.player.terminated)
+            self.assertGreater(unlimited.player.steps, 1)
+
+            app.view = setup
+            click(setup.limit_button)
+            click(setup.buttons['watch'])
+            limited = app.view
+            limited.step()
+            self.assertEqual(limited.player.steps, 1)
+            self.assertTrue(limited.player.done)
+            self.assertFalse(limited.player.terminated)
 
         self._run_with_dummy_display(check)
 
