@@ -34,6 +34,16 @@ Train `experiment` first, or omit it to evaluate only the included model. Evalua
 
 For one reference run, the included checkpoint averaged 1,290.8 points across seeds 1000–1019 with tray search off, versus 625.1 for score-greedy and 62.2 for random.
 
+## Auto-play on iPhone Mirroring (macOS)
+
+```bash
+.venv/bin/python -m blockblast_rl mirror status
+.venv/bin/python -m blockblast_rl mirror inspect
+.venv/bin/python -m blockblast_rl mirror play --agent pretrained --until-game-over
+```
+
+Requires **Accessibility** and **Screen Recording** permissions in *System Settings → Privacy & Security*. Press `Esc` or pull your mouse away to stop immediately.
+
 ## Run the tests
 
 ```bash
