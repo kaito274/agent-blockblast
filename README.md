@@ -1,16 +1,16 @@
 # Block Blast RL Studio
 
-Play a block puzzle, watch a trained agent, or train one yourself. Everything runs locally in one desktop window. Start with the included agent; you don't have to train anything to try it.
+Play the classic 8×8 block puzzle, watch an RL agent clear lines in real time, train your own model, or solve tricky custom boards — all in one desktop app.
 
-[**Get started**](#get-started) · [**Watch the demo**](docs/media/gameplay.mp4) · [**Explore the modes**](#explore-the-modes)
+[**Get started**](#get-started) · [**Game modes**](#game-modes) · [**Watch the demo**](docs/media/gameplay.mp4)
 
 [![The pretrained agent places pieces and clears lines in RL Studio](docs/media/gameplay.gif)](docs/media/gameplay.mp4)
 
-*Recorded in the app: the included `pretrained` agent, seed 101, with tray lookahead enabled. Click the preview to open the clip.*
+*Pretrained agent playing with tray lookahead. Click the preview to watch the full clip.*
 
 ## Get started
 
-On macOS, install **Python 3.11 or newer** and make sure `python3 --version` uses that version. Then run this once:
+Requires [Python 3.11+](https://www.python.org/downloads/). Clone the repo, install the GUI dependency, and launch:
 
 ```bash
 git clone https://github.com/kaito274/agent-blockblast.git
@@ -20,33 +20,33 @@ python3 -m venv .venv
 .venv/bin/python -m blockblast_rl
 ```
 
-Already cloned? Skip the first two lines and run the rest from the project folder. Next time, only the last line is needed. No GPU or browser server required.
+Pick **Human Play** to jump straight into a game, or **Use Existing Model → `pretrained` → Watch Play** to see the AI in action.
 
-**Try this first:** choose **Use Existing Model → pretrained → Watch Play**. Press **Space** to pause, then **→** to see what one placement changes. To play yourself, choose **Human Play** from the main menu.
+## Game modes
 
-## Explore the modes
-
-| Pick this | To do this |
+| Mode | What you can do |
 | --- | --- |
-| **Human Play** | Pick a piece and place it on the board. The outline shows where it will land. |
-| **Use Existing Model** | Watch a saved agent play. Step through a tricky board, turn on tray lookahead, or switch the move limit off to play until game over. |
-| **Train Model** | Name an agent, choose TD or SARSA, and start with the defaults. Watch the board, rewards, and weights change as it learns. Use **Resume** later to continue the same agent. |
-| **Board Solver** | Paint a board and draw up to three pieces. Press **Enter** to see the placements. Press **Enter** again after a solution to keep the resulting board and clear the figure slots. |
+| **Human Play** | Click or press `1`–`3` to select a piece, hover for a live placement preview, and click to place. Press `R` to restart or `N` for a new seed. |
+| **Use Existing Model** | Watch any saved agent in `models/` play. Pause (`Space`), step one move (`→`), adjust speed (`↑`/`↓`), or toggle **Tray Search** to plan across all pieces in the current tray. |
+| **Train Model** | Create, resume, or fork an agent with **TD** or **SARSA**, tune normal & advanced hyperparameters, and watch the board, weights, and episode scores update live. |
+| **Board Solver** | Paint any 8×8 board and draw up to 3 custom pieces. Press `Enter` for step-by-step placements optimized for line clears and next-round survival. |
 
 ### Live training dashboard
 
 ![Live training: board, latest decision, individual weight changes, and episode scores](docs/media/training.png)
 
-The latest decision shows whether the agent explored or chose its highest-ranked move. **Space** pauses, **→** steps once, and **F** fast-forwards. Use **Stop & Save** to keep a checkpoint you can open in **Use Existing Model**.
+Watch every decision in real time — explore vs. exploit, TD/SARSA error, all learned feature weights, and run min/max/mean episode scores. Press `Space` to pause, `→` to step, `F` to fast-forward, or **Stop & Save** to keep a checkpoint you can play immediately.
 
-### Three-piece board solution
+### Custom board solver
 
 ![Board Solver shows three placements, with the two completed rows outlined in gold](docs/media/solver.png)
 
-In this example, the square and T clear a row so the five-cell bar can fit. Gold outlines show the cleared lines before they disappear.
+Stuck on a tight board? Paint the grid and your 3 pieces to get an optimal placement order with cleared lines outlined in gold and a next-round piece survival check. Press **Next Turn** to carry the cleared board forward into the next round.
 
-## Under the hood
+## Learn more
 
-The agent learns which legal placements lead to future points. Read about [actions, state, and scoring](docs/rl-environment.md), [policy updates and training settings](docs/policy-and-training.md), or [terminal commands for batch training and evaluation](docs/cli.md).
+- [Actions, state, and scoring](docs/rl-environment.md)
+- [Policy updates, features, and hyperparameters](docs/policy-and-training.md)
+- [CLI commands for batch training and evaluation](docs/cli.md)
 
-**Engine credit:** The bundled Python game engine is adapted from [TonyYHL/Block-Blast-App](https://github.com/TonyYHL/Block-Blast-App) and retains its [MIT license](blockblast_rl/ENGINE_LICENSE). RL Studio’s desktop interface, training tools, and solver were built for this project.
+**Credits:** The bundled Python game engine is adapted from [TonyYHL/Block-Blast-App](https://github.com/TonyYHL/Block-Blast-App) under the [MIT license](blockblast_rl/ENGINE_LICENSE). The RL Studio UI, training tools, and board solver were built for this project.
