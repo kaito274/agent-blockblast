@@ -55,7 +55,8 @@ def show_move(delay):
 
 def command_parser():
     parser = argparse.ArgumentParser(prog='python3 -m blockblast_rl', description=__doc__)
-    subs = parser.add_subparsers(dest='command', required=True)
+    subs = parser.add_subparsers(dest='command')
+    subs.add_parser('gui', help='open the unified GUI dashboard (default when no command is given)')
     training = subs.add_parser('train', help='create or resume a named agent')
     target = training.add_mutually_exclusive_group()
     target.add_argument('--agent', type=agent_name, help='checkpoint name in models/ (default: trained)')
@@ -70,9 +71,14 @@ def command_parser():
     training.add_argument('--seed', type=int, help='initial training RNG seed (default: 42)')
     training.add_argument('--max-steps', type=positive, help='per-episode move cap (default: 300)')
     training.add_argument('--algorithm', choices=('td', 'sarsa'), help='update rule for a new agent (default: td); resume inherits it')
+    training.add_argument('--features', dest='feature_set', choices=('v1', 'v2'),
+                          help='feature set: v1 (10 features) or v2 (12 features with isolated holes & near-full lines)')
+    training.add_argument('--tray-search', action=argparse.BooleanOptionalAction, default=None,
+                          help='plan across remaining pieces in the current tray using beam search')
     training.add_argument('--alpha', type=float, help='base learning rate (default: 0.035)')
     training.add_argument('--alpha-count-c', type=float, help='C in alpha * C / (C + prior visits); 0 uses constant alpha (default)')
     training.add_argument('--gamma', type=float, help='reward discount (default: 0.95)')
+    training.add_argument('--reward-scale', type=float, help='points per model value unit (default: 30)')
     training.add_argument('--epsilon-start', type=float, help='initial exploration probability (default: 0.35)')
     training.add_argument('--epsilon-end', type=float, help='final exploration probability (default: 0.05)')
     training.add_argument('--epsilon-decay', type=positive, help='total episodes for exploration decay (default: 400)')
@@ -91,6 +97,8 @@ def command_parser():
         action.add_argument('--seed', type=int, default=101, help='first game seed')
         action.add_argument('--games', type=positive, default=1 if action is play else 20)
         action.add_argument('--max-steps', type=positive, default=300, help='per-game move cap')
+        action.add_argument('--tray-search', action='store_true',
+                            help='plan across remaining pieces in the current tray using beam search')
     play.add_argument('--headless', action='store_true', help='play without opening a window')
     play.add_argument('--watch', action='store_true', help='show each move in the terminal instead of opening a window')
     play.add_argument('--delay', type=float, default=0.45, help='seconds between visible moves')
@@ -107,6 +115,16 @@ def load_training_window():
     return TrainingWindow
 
 
+def load_dashboard():
+    try:
+        from .dashboard import run_dashboard
+    except ModuleNotFoundError as exc:
+        if exc.name != 'pygame':
+            raise
+        raise ValueError('Pygame is not installed. Use the project .venv or install requirements-gui.txt.') from exc
+    return run_dashboard
+
+
 def run_training(args):
     if not math.isfinite(args.viz_delay) or not 0 <= args.viz_delay <= 5:
         raise ValueError('viz-delay must be between 0 and 5 seconds')
@@ -119,8 +137,9 @@ def run_training(args):
         raise ValueError(f'No checkpoint to resume at {path}; omit --resume to create it')
     if exists and (args.from_scratch or args.init_from):
         raise ValueError(f'Checkpoint already exists at {path}; choose a new agent name')
-    settings = {key: getattr(args, key) for key in ('seed', 'alpha', 'gamma', 'max_steps', 'algorithm', 'alpha_count_c',
-                                                    'epsilon_start', 'epsilon_end', 'epsilon_decay')
+    settings = {key: getattr(args, key) for key in ('seed', 'alpha', 'gamma', 'reward_scale', 'max_steps', 'algorithm',
+                                                    'alpha_count_c', 'epsilon_start', 'epsilon_end', 'epsilon_decay',
+                                                    'feature_set', 'tray_search')
                 if getattr(args, key) is not None}
     source = agent_path(args.init_from) if args.init_from else path if exists else None
     trainer = Trainer.resume(source, **settings) if source else Trainer(**settings)
@@ -131,7 +150,8 @@ def run_training(args):
     else:
         print(f'Training new agent: {path.stem}', flush=True)
     schedule = f', visit decay C={trainer.alpha_count_c:g}' if trainer.alpha_count_c else ', constant alpha'
-    print(f'Algorithm: {trainer.algorithm} | alpha={trainer.alpha:g}{schedule} | gamma={trainer.model.gamma:g}', flush=True)
+    tray = ' | tray-search=on' if trainer.tray_search else ''
+    print(f'Algorithm: {trainer.algorithm} | features={trainer.model.feature_set} | alpha={trainer.alpha:g}{schedule} | gamma={trainer.model.gamma:g}{tray}', flush=True)
     initial_episodes, initial_steps = trainer.episodes, trainer.steps
     episodes = (args.episodes or 200) if args.steps is None else None
     interval = max(1, (episodes or 100) // 5)
@@ -156,7 +176,9 @@ def main(argv=None):
     parser = command_parser()
     args = parser.parse_args(argv)
     try:
-        if args.command == 'train':
+        if args.command in (None, 'gui'):
+            load_dashboard()(MODELS_DIR)
+        elif args.command == 'train':
             run_training(args)
         elif args.command == 'play':
             checkpoint = args.model or agent_path(args.agent or 'pretrained')
@@ -173,12 +195,12 @@ def main(argv=None):
                     if exc.name != 'pygame':
                         raise
                     raise ValueError('Pygame is not installed. Use the project .venv or install requirements-gui.txt; use --headless for no window.') from exc
-                run(policy, args.seed, args.max_steps, args.delay, checkpoint.stem)
+                run(policy, args.seed, args.max_steps, args.delay, checkpoint.stem, tray_search=args.tray_search)
                 return
             print(f'Loaded {checkpoint}', flush=True)
             callback = show_move(args.delay) if args.watch else None
             for seed in seeds:
-                result = play_episode(policy, seed, args.max_steps, callback)
+                result = play_episode(policy, seed, args.max_steps, callback, tray_search=args.tray_search)
                 outcome = 'game over' if result.terminated else 'move cap reached'
                 print(f'Seed {seed}: score={result.score}, moves={result.steps}, {outcome}', flush=True)
         else:
@@ -194,7 +216,8 @@ def main(argv=None):
             seeds = range(args.seed, args.seed + args.games)
             width = max(13, max(len(name) for name, _ in contestants))
             for name, agent in contestants:
-                results = [play_episode(agent, seed, args.max_steps) for seed in seeds]
+                use_tray = args.tray_search and isinstance(agent, LinearPolicy)
+                results = [play_episode(agent, seed, args.max_steps, tray_search=use_tray) for seed in seeds]
                 print(f'{name:<{width}} {score_line(results)}')
     except (ValueError, OSError, KeyError, TypeError, RuntimeError) as exc:
         parser.error(str(exc))
