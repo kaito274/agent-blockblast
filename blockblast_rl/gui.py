@@ -18,6 +18,13 @@ def blocks(shape, row=0, col=0):
     return [(row + y, col + x) for y, line in enumerate(shape) for x, bit in enumerate(line) if bit]
 
 
+def draw_tile(screen, rect, color):
+    tone = pygame.Color(color)
+    pygame.draw.rect(screen, tone.lerp('black', 0.30), rect, border_radius=5)
+    pygame.draw.rect(screen, tone.lerp('white', 0.38), rect.inflate(-2, -2), border_radius=4)
+    pygame.draw.rect(screen, tone, rect.inflate(-8, -8).move(0, -1), border_radius=3)
+
+
 class Viewer:
     def __init__(self, screen, policy, seed, max_steps, delay, label='Pretrained agent'):
         self.screen, self.policy, self.max_steps = screen, policy, max_steps
@@ -90,10 +97,7 @@ class Viewer:
         self.screen.blit(self.fonts[style].render(text, True, color), where)
 
     def tile(self, rect, color):
-        tone = pygame.Color(color)
-        pygame.draw.rect(self.screen, tone.lerp('black', 0.30), rect, border_radius=5)
-        pygame.draw.rect(self.screen, tone.lerp('white', 0.38), rect.inflate(-2, -2), border_radius=4)
-        pygame.draw.rect(self.screen, tone, rect.inflate(-8, -8).move(0, -1), border_radius=3)
+        draw_tile(self.screen, rect, color)
 
     def draw(self):
         obs = self.player.observation

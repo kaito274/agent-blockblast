@@ -48,18 +48,24 @@ class LinearPolicy:
         return sum(weight * item for weight, item in zip(self.weights, vector))
 
     def choose(self, moves, rng, epsilon=0.0):
+        move, vector, _ = self.choose_with_mode(moves, rng, epsilon)
+        return move, vector
+
+    def choose_with_mode(self, moves, rng, epsilon=0.0):
         if epsilon and rng.random() < epsilon:
             move = rng.choice(moves)
-            return move, features(move)
+            return move, features(move), True
         pairs = ((move, features(move)) for move in moves)
-        return max(pairs, key=lambda pair: pair[0].reward / REWARD_SCALE + self.gamma * self.value(pair[1]))
+        move, vector = max(pairs, key=lambda pair: pair[0].reward / REWARD_SCALE + self.gamma * self.value(pair[1]))
+        return move, vector, False
 
     def update(self, vector, target, alpha):
         error = target - self.value(vector)
         # Bound individual updates when a rare board clear awards +300 points.
-        error = max(-12.0, min(12.0, error))
+        clipped = max(-12.0, min(12.0, error))
         for i, item in enumerate(vector):
-            self.weights[i] += alpha * error * item
+            self.weights[i] += alpha * clipped * item
+        return error
 
     def save(self, path, metadata=None):
         path = Path(path)

@@ -46,6 +46,19 @@ python3.13 -m blockblast_rl train --agent pretrained-plus --init-from pretrained
 
 The bundled `pretrained` checkpoint is never overwritten. Older checkpoints, including that one, restore weights and totals but start a new deterministic RNG stream because they did not save the old RNG state. `--model PATH` and `--output PATH` still accept explicit checkpoint paths. Save runs for a given agent sequentially, not in parallel.
 
+### Watch training live on the Mac
+
+```bash
+.venv/bin/python -m blockblast_rl train --agent visual-demo --episodes 5 --visualize
+.venv/bin/python -m blockblast_rl train --agent visual-demo --resume --steps 150 --visualize --viz-delay 0.10
+```
+
+- **Board:** Shows the real training game. Mint outlines mark the last placement, gold outlines mark cleared cells, and the tray shows the pieces now available.
+- **Last decision:** See whether exploration chose a random legal move or the policy picked its best estimated move. Immediate points come from the engine; estimated future points are the policy's discounted estimate before the update. The TD error is the learning target minus the predicted value, expressed in game-point units. No TD error on the opening move is normal: there is no previous afterstate to update.
+- **Weights and scores:** See all ten learned weights and their signed change on the latest move, plus the scores of the latest 24 completed episodes from this run. The graph tracks training scores, not a held-out evaluation.
+
+Use **Space** to pause, **Right Arrow** to advance one move, and **Up/Down** to change speed. Closing the window or pressing **Esc** continues training without the GUI. At the end, the checkpoint is saved before the window waits for you to close it. The monitor slows down playback so you can see each move but does not change the learning results for the same seed and settings. Omit `--visualize` for fast batch training.
+
 ### Evaluate on the same seeds as the baselines
 
 ```bash
@@ -86,3 +99,4 @@ The engine provides the rules and the reward; the agent learns **which moves lea
 - `blockblast_rl/training.py`: resumable training, exploration scheduling, and move budgets.
 - `blockblast_rl/__main__.py`: `train`, `play`, and `evaluate` commands.
 - `blockblast_rl/gui.py`: native playback window; its event loop follows the [Pygame CE quick start](https://pyga.me/docs/#quick-start).
+- `blockblast_rl/training_gui.py`: live training board, decision details, weights, and episode-score chart.

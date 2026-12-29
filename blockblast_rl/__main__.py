@@ -4,6 +4,7 @@ import math
 import re
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from statistics import mean, median
 
@@ -73,6 +74,8 @@ def command_parser():
     training.add_argument('--epsilon-start', type=float, help='initial exploration probability (default: 0.35)')
     training.add_argument('--epsilon-end', type=float, help='final exploration probability (default: 0.05)')
     training.add_argument('--epsilon-decay', type=positive, help='total episodes for exploration decay (default: 400)')
+    training.add_argument('--visualize', action='store_true', help='show the live game and weight changes in the Mac GUI')
+    training.add_argument('--viz-delay', type=float, default=0.20, help='seconds per move while visualizing')
     play = subs.add_parser('play', help='watch a checkpoint play in a native window')
     evaluate = subs.add_parser('evaluate', help='compare a checkpoint with greedy and random')
     for action in (play, evaluate):
@@ -88,7 +91,19 @@ def command_parser():
     return parser
 
 
+def load_training_window():
+    try:
+        from .training_gui import TrainingWindow
+    except ModuleNotFoundError as exc:
+        if exc.name != 'pygame':
+            raise
+        raise ValueError('Pygame is not installed. Use the project .venv or install requirements-gui.txt.') from exc
+    return TrainingWindow
+
+
 def run_training(args):
+    if not math.isfinite(args.viz_delay) or not 0 <= args.viz_delay <= 5:
+        raise ValueError('viz-delay must be between 0 and 5 seconds')
     path = args.output or agent_path(args.agent or 'trained')
     pretrained = agent_path('pretrained')
     if path.resolve() == pretrained.resolve() or (path.exists() and pretrained.exists() and path.samefile(pretrained)):
@@ -118,10 +133,15 @@ def run_training(args):
             print(f'episode {initial_episodes + i}: score={result.score}, moves={result.steps}, '
                   f'additional moves={trainer.steps - initial_steps}', flush=True)
 
-    results = trainer.run(episodes=episodes, steps=args.steps, on_episode=progress)
-    trainer.save(path)
-    print(f'This run: {score_line(results)}')
-    print(f'Saved {path} ({trainer.episodes} total episodes, {trainer.steps} total training moves)')
+    monitor = load_training_window()(path.stem, args.viz_delay) if args.visualize else nullcontext()
+    with monitor as window:
+        results = trainer.run(episodes=episodes, steps=args.steps, on_episode=progress,
+                              on_move=window.show_move if window else None)
+        trainer.save(path)
+        print(f'This run: {score_line(results)}')
+        print(f'Saved {path} ({trainer.episodes} total episodes, {trainer.steps} total training moves)', flush=True)
+        if window:
+            window.finish()
 
 
 def main(argv=None):
