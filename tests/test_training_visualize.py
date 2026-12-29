@@ -80,6 +80,17 @@ class TrainingWindowTests(unittest.TestCase):
                 view.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RIGHT))
                 self.assertTrue(view.paused)
                 self.assertTrue(view.step_requested)
+                self.assertTrue(view.error_text(trace[0]).startswith('TD update:'))
+                self.assertTrue(view.error_text(trace[-1]).startswith('TD error (target − prediction):'))
                 pygame.event.post(pygame.event.Event(pygame.QUIT))
                 view.show_move(trace[-1])
                 self.assertFalse(view.active)
+
+    def test_dashboard_labels_sarsa_error_for_sarsa_runs(self):
+        from blockblast_rl.training_gui import TrainingWindow
+
+        trace = []
+        Trainer(seed=123, max_steps=3, algorithm='sarsa').run(episodes=1, on_move=trace.append)
+        view = TrainingWindow('sarsa-agent', 0.0, 'sarsa')
+        self.assertEqual(trace[0].algorithm, 'sarsa')
+        self.assertTrue(view.error_text(trace[0]).startswith('SARSA error (target − prediction):'))

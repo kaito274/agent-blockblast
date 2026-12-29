@@ -137,7 +137,7 @@ def run_training(args):
             print(f'episode {initial_episodes + i}: score={result.score}, moves={result.steps}, '
                   f'additional moves={trainer.steps - initial_steps}', flush=True)
 
-    monitor = load_training_window()(path.stem, args.viz_delay) if args.visualize else nullcontext()
+    monitor = load_training_window()(path.stem, args.viz_delay, trainer.algorithm) if args.visualize else nullcontext()
     with monitor as window:
         results = trainer.run(episodes=episodes, steps=args.steps, on_episode=progress,
                               on_move=window.show_move if window else None)

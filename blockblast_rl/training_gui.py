@@ -15,8 +15,8 @@ LABELS = dict(zip(FEATURES, ('Bias', 'Board density', 'Density squared', 'Edges 
 
 
 class TrainingWindow:
-    def __init__(self, agent, delay):
-        self.agent, self.delay = agent, round(delay * 1000)
+    def __init__(self, agent, delay, algorithm='td'):
+        self.agent, self.delay, self.algorithm = agent, round(delay * 1000), algorithm
         self.frame = None
         self.active = self.paused = self.step_requested = self.saved = False
         self.scores = deque(maxlen=GRAPH_COUNT)
@@ -122,7 +122,8 @@ class TrainingWindow:
     def draw(self):
         self.screen.fill(BG)
         self.text('Block Blast / Live training', 28, 22, 'title')
-        self.text(f'AGENT  {self.agent[:32]}', 30, 65, 'small', MUTED)
+        algo = (self.frame.algorithm if self.frame else self.algorithm).upper()
+        self.text(f'AGENT  {self.agent[:32]}  ·  {algo}', 30, 65, 'small', MUTED)
         state = 'CHECKPOINT SAVED' if self.saved else 'PAUSED' if self.paused else 'TRAINING LIVE'
         self.text(state, 1027, 33, 'body', GOLD if self.paused and not self.saved else MINT, right=True)
         if self.frame:
@@ -172,6 +173,11 @@ class TrainingWindow:
     def panel(self, y, height):
         pygame.draw.rect(self.screen, PANEL, (400, y, 630, height), border_radius=12)
 
+    def error_text(self, frame):
+        label = 'SARSA' if frame.algorithm == 'sarsa' else 'TD'
+        errors = ' / '.join(f'{error:+.1f}' for error in frame.td_errors)
+        return f'{label} error (target − prediction): {errors} pts' if errors else f'{label} update: waiting for a previous move'
+
     def draw_decision(self):
         self.panel(95, 129)
         self.text('Last decision', 420, 109, 'section')
@@ -183,8 +189,7 @@ class TrainingWindow:
         a = f.action
         self.text(f'Slot {a.slot + 1} to row {a.row + 1}, column {a.col + 1}  ·  {f.legal_count} legal moves  ·  exploration {f.epsilon:.0%}', 420, 143, 'body')
         self.text(f'Reward {f.result.reward:+,} points  ·  Estimated future {f.future_points:+.1f} points before update', 420, 170, 'body', GOLD)
-        errors = ' / '.join(f'{error:+.1f}' for error in f.td_errors)
-        self.text(f'TD error (target − prediction): {errors} pts' if errors else 'TD update: waiting for a previous move', 420, 198, 'small', MUTED)
+        self.text(self.error_text(f), 420, 198, 'small', MUTED)
 
     def draw_weights(self):
         self.panel(234, 286)

@@ -23,6 +23,7 @@ class LearningFrame:
     td_errors: tuple[float, ...]
     weights: tuple[float, ...]
     weight_changes: tuple[float, ...]
+    algorithm: str = 'td'
 
 
 class Trainer:
@@ -147,7 +148,7 @@ class Trainer:
                 on_move(LearningFrame(
                     self.episodes + 1, steps, self.steps + steps, result.terminated or steps == self.max_steps,
                     before, move.action, result, explored, epsilon, len(moves), future, tuple(errors),
-                    weights, tuple(new - old for new, old in zip(weights, weights_before)),
+                    weights, tuple(new - old for new, old in zip(weights, weights_before)), self.algorithm,
                 ))
             if result.terminated or steps == self.max_steps:
                 break
