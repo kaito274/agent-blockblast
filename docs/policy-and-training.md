@@ -22,7 +22,7 @@ The agent learns the **weights**, not how the rules, actions, or scoring work. A
 |---|---:|---|
 | `--algorithm` | `td` | Update rule: `td` or `sarsa`. |
 | `--features` | `v1` | Feature set: `v1` (10 features) or `v2` (12 features adding `isolated_holes` and `near_full_lines`). |
-| `--tray-search` | off | Plan across the remaining pieces in the current tray via beam search. Also available on `play` and `evaluate`. |
+| `--tray-search` | off | Prefer plans that use every remaining piece in the current tray. Fall back to backtracking when the beam finds none. Also available on `play` and `evaluate`. |
 | `--alpha` | `0.035` | Base learning rate. |
 | `--alpha-count-c` | `0` | `0` keeps alpha fixed; positive `C` enables visit-based decay. |
 | `--gamma` | `0.95` | Discount for future rewards. |
@@ -39,7 +39,7 @@ The optional visit schedule is `alpha_effective = alpha × C / (C + N(s,a))`, wh
 
 In an earlier `gameplay1` replay (seed 101, after move 30, score 901), the square at row 7, column 3 was the model's top single-move choice but left no way to finish the tray. Of 18 legal first moves, only two could finish the tray: the square at (6, 1), ranked ninth, and the T at (6, 6), ranked sixteenth. Coordinates here are one-based and mark the top-left of each piece. The old width-8 beam pruned both. Increasing just the old beam width to 9 reproduced the successful choice.
 
-The backtracking variant tested on that position chose the square at (6, 1), then the T at (6, 6), then the vertical bar at (4, 5). The last two placements clear rows 6 and 4 respectively. This completes the tray without retraining. Backtracking can find a current-tray completion when the beam misses it, but that does not guarantee the best score among all completions or account for the next random tray. Training exploration can also bypass the planner.
+The current search chose the square at (6, 1), then the T at (6, 6), then the vertical bar at (4, 5). The last two placements clear rows 6 and 4 respectively. This completes the tray without retraining. Backtracking can find a current-tray completion when the beam misses it, but that does not guarantee the best score among all completions or account for the next random tray. Training exploration can also bypass the planner.
 
 ## Model features
 
@@ -74,7 +74,7 @@ weights += alpha × clip(TD error, -12, 12) × x_prev
 
 ## Reading the live training window
 
-Use the `--visualize` flag documented in the [README](../README.md#watch-training-live-on-the-mac).
+Choose **Train Model** in [RL Studio](../README.md#explore-the-modes), or use the standalone [`--visualize` flag](cli.md#watch-training-live).
 
 - **Board and tray:** The position **after** the latest move. Mint outlines mark placed cells that remain; gold outlines mark cells removed by a clear. The tray shows the next decision's available pieces.
 - **Explore / Exploit:** Whether this step was random or selected by the current value model. The legal-move count and estimated future points are from **before** the weight update.

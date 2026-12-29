@@ -92,22 +92,46 @@ class LinearPolicy:
     def _tray_value(self, board, pieces, combo, combo_expires, beam_width):
         next_moves = list(candidate_moves_from_state(board, pieces, combo, combo_expires))
         if not next_moves:
-            return 0.0
+            return False, 0.0
         scored = [(self._move_score(m, self.features(m)), m) for m in next_moves]
         if next_moves[0].pieces_left == 0:
-            return max(score for score, _ in scored)
+            return True, max(score for score, _ in scored)
         scored.sort(key=lambda item: item[0], reverse=True)
-        best = float('-inf')
+        best_key = (False, float('-inf'))
         for _, move in scored[:beam_width]:
             remaining = tuple(-1 if i == move.action.slot else p for i, p in enumerate(pieces))
-            cont = self._tray_value(move.board, remaining, move.combo, move.combo_expires, beam_width)
+            survived, cont = self._tray_value(move.board, remaining, move.combo, move.combo_expires, beam_width)
             total = move.reward / self.reward_scale + self.gamma * cont
-            if total > best:
-                best = total
-        return best
+            key = (survived, total)
+            if key > best_key:
+                best_key = key
+        return best_key
 
-    def choose_tray_lookahead(self, observation, moves, rng, epsilon=0.0, beam_width=8):
-        """Plan across the deterministic remaining pieces in the current tray."""
+    def _tray_backtrack(self, board, pieces, combo, combo_expires, dead_states):
+        """Exact memoized DFS fallback when beam search finds no surviving tray sequence."""
+        state_key = (board, pieces)
+        if state_key in dead_states:
+            return None
+        next_moves = list(candidate_moves_from_state(board, pieces, combo, combo_expires))
+        if not next_moves:
+            dead_states.add(state_key)
+            return None
+        if next_moves[0].pieces_left == 0:
+            return max(self._move_score(m, self.features(m)) for m in next_moves)
+        for move in next_moves:
+            remaining = tuple(-1 if i == move.action.slot else p for i, p in enumerate(pieces))
+            cont = self._tray_backtrack(move.board, remaining, move.combo, move.combo_expires, dead_states)
+            if cont is not None:
+                return move.reward / self.reward_scale + self.gamma * cont
+        dead_states.add(state_key)
+        return None
+
+    def choose_tray_lookahead(self, observation, moves, rng, epsilon=0.0, beam_width=12):
+        """Plan across the deterministic remaining pieces in the current tray.
+
+        Prioritizes surviving the full tray; falls back to exact memoized backtracking
+        whenever beam search fails to find a surviving sequence.
+        """
         if epsilon and rng.random() < epsilon:
             move = rng.choice(moves)
             return move, self.features(move), True
@@ -115,13 +139,27 @@ class LinearPolicy:
             return self.choose_with_mode(moves, rng, 0.0)
         scored = [(self._move_score(m, v), m, v) for m in moves for v in (self.features(m),)]
         scored.sort(key=lambda item: item[0], reverse=True)
-        best_total, best_move, best_vec = float('-inf'), None, None
-        for _, move, vec in scored[:beam_width]:
+        limit = len(scored) if len(scored) <= 24 else beam_width
+        best_key, best_move, best_vec = (False, float('-inf')), None, None
+        for _, move, vec in scored[:limit]:
             remaining = tuple(-1 if i == move.action.slot else p for i, p in enumerate(observation.pieces))
-            cont = self._tray_value(move.board, remaining, move.combo, move.combo_expires, beam_width)
+            survived, cont = self._tray_value(move.board, remaining, move.combo, move.combo_expires, beam_width)
             total = move.reward / self.reward_scale + self.gamma * cont
-            if total > best_total:
-                best_total, best_move, best_vec = total, move, vec
+            key = (survived, total)
+            if key > best_key:
+                best_key, best_move, best_vec = key, move, vec
+        if best_key[0]:
+            return best_move, best_vec, False
+        # Beam search found no surviving full-tray sequence: run exact backtracking over all moves.
+        dead_states = set()
+        surviving = []
+        for _, move, vec in scored:
+            remaining = tuple(-1 if i == move.action.slot else p for i, p in enumerate(observation.pieces))
+            cont = self._tray_backtrack(move.board, remaining, move.combo, move.combo_expires, dead_states)
+            if cont is not None:
+                surviving.append((move.reward / self.reward_scale + self.gamma * cont, move, vec))
+        if surviving:
+            _, best_move, best_vec = max(surviving, key=lambda item: item[0])
         return best_move, best_vec, False
 
     def update(self, vector, target, alpha):

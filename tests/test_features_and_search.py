@@ -89,6 +89,43 @@ class FeatureV2AndTraySearchTests(unittest.TestCase):
         ep = play_episode(policy, seed=42, max_steps=10, tray_search=True)
         self.assertGreater(ep.steps, 0)
 
+    def test_tray_lookahead_finishes_screenshot_position(self):
+        # Keep the screenshot position as a full-tray regression case.
+        env = Environment(0)
+        board = [
+            [0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 1, 1, 1, 1, 0, 0, 0],
+            [1, 0, 0, 0, 1, 1, 1, 0],
+            [1, 1, 1, 1, 0, 1, 1, 1],
+            [1, 1, 1, 1, 0, 1, 1, 0],
+            [0, 0, 1, 1, 1, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 1, 0, 0, 0, 0, 0, 0],
+        ]
+        env.game.board = board
+        env.game.actions = [4, 27, 29]  # 2x2, 5x1 vertical, T-piece
+        policy = LinearPolicy(weights=[0.0] * 10, gamma=0.95)
+        for _ in range(3):
+            obs = env.observation()
+            moves = list(candidate_moves(obs))
+            chosen, _, _ = policy.choose_tray_lookahead(obs, moves, Random(0), epsilon=0.0, beam_width=1)
+            res = env.step(chosen.action)
+            self.assertFalse(res.terminated)
+
+    def test_tray_lookahead_backtracks_when_beam_misses_surviving_move(self):
+        env = Environment(0)
+        env.game.board = [list(map(int, row)) for row in (
+            '10111000', '00100110', '01101100', '11111100',
+            '11110110', '10101111', '00000111', '10101100',
+        )]
+        env.game.actions = [30, 24, 18]
+        policy = LinearPolicy()
+        for _ in range(3):
+            obs = env.observation()
+            choice, _, _ = policy.choose_tray_lookahead(obs, list(candidate_moves(obs)), Random(0), beam_width=1)
+            self.assertFalse(env.step(choice.action).terminated)
+        self.assertNotIn(-1, env.observation().pieces)
+
 
 if __name__ == '__main__':
     unittest.main()
