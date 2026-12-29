@@ -12,6 +12,26 @@ Start with [Block Blast RL environment](rl-environment.md) for the action count,
 
 The agent learns the **weights**, not how the rules, actions, or scoring work. An individual positive weight is not a guarantee that maximizing just that feature helps: features are combined, and some are correlated.
 
+## Update modes and hyperparameters
+
+**TD is a family of methods, not the opposite of SARSA.** `--algorithm td` is the existing default for new agents: it learns the value of the previous afterstate using the move actually taken afterward. It is on-policy and SARSA-like, but it updates `V(afterstate)` directly rather than `Q(state, action)`. The slide's `max Q(next state, action)` target is **off-policy Q-learning**, which is not one of the two modes.
+
+`--algorithm sarsa` uses the same linear features and play policy but updates the action value directly. Write `q(s,a) = predicted_immediate_points(s,a) / 30 + gamma × V(afterstate(s,a))`. For the chosen `a`, sample the next action `a'` using the same epsilon-greedy behavior policy, then use `target = observed_reward / 30 + gamma × q(s',a')`. Carry `a'` forward as the actual next move, rather than selecting again after the update. At game over the continuation value is zero. At a move cap, sample `a'` only for the target; it is not played. The weight update uses the action-value gradient `gamma × features(afterstate(s,a))`, with the same TD-error clipping as the default. Both modes use the same checkpoint weights for playback.
+
+| Flag | New-agent default | Meaning |
+|---|---:|---|
+| `--algorithm` | `td` | Update rule: `td` or `sarsa`. |
+| `--alpha` | `0.035` | Base learning rate. |
+| `--alpha-count-c` | `0` | `0` keeps alpha fixed; positive `C` enables visit-based decay. |
+| `--gamma` | `0.95` | Discount for future rewards. |
+| `--epsilon-start` / `--epsilon-end` | `0.35` / `0.05` | Initial and final probability of choosing a random legal move. |
+| `--epsilon-decay` | `400` | Total episodes over which epsilon decays. |
+| `--episodes` / `--steps` | `200` episodes | Budget for this run; `--steps` counts real placements and finishes the last episode. |
+| `--max-steps` | `300` | Move cap per episode. |
+| `--seed` | `42` | Initial training RNG seed. |
+
+The optional visit schedule is `alpha_effective = alpha × C / (C + N(s,a))`, where `N` counts **prior** visits, so the first visit uses the base alpha. Set `--alpha 1` to match the slide's formula exactly under this counting convention. The key uses board, tray, combo, timer, and action, but not cumulative score. Counts are collected only when decay is enabled and are saved with the checkpoint. Exact repeats can be infrequent; the model generalizes through shared weights, not through a Q-table. Resume inherits the chosen rule and settings unless overridden.
+
 ## The model's ten features
 
 | Feature | What it measures in the afterstate |
@@ -27,7 +47,7 @@ The agent learns the **weights**, not how the rules, actions, or scoring work. A
 | Combo time left | Combo countdown divided by 3 if there is an active combo, otherwise 0. |
 | Pieces left in tray | Number of unplayed pieces **immediately after the move, before any refill**, divided by 2. |
 
-## How one move updates the weights
+## How one move updates the weights in default TD mode
 
 The afterstate value estimates points **after** that move; the points earned by the move itself are separate. So the next move's reward is evidence about the **previous** afterstate's value. The opening move has no prior afterstate to update.
 
@@ -47,7 +67,7 @@ Use the `--visualize` flag documented in the [README](../README.md#watch-trainin
 
 - **Board and tray:** The position **after** the latest move. Mint outlines mark placed cells that remain; gold outlines mark cells removed by a clear. The tray shows the next decision's available pieces.
 - **Explore / Exploit:** Whether this step was random or selected by the current value model. The legal-move count and estimated future points are from **before** the weight update.
-- **TD error:** The unclipped error expressed in game-point units (`30 × model error`). On a terminal step, two numbers can appear: the prior-afterstate error and the final-afterstate error. No error on an ordinary first move is expected.
+- **TD error:** The unclipped error expressed in game-point units (`30 × model error`). In default TD mode, a terminal step can display two errors, and the ordinary opening move has none. SARSA displays one action-value error per move, including the opening move.
 - **Weight / Change this move:** The post-update weight and signed difference from before this step. The horizontal bars show how the changes compare to each other on that move; read the numbers to compare changes across moves.
 - **Episode score:** The most recent 24 completed training episodes **in this run**, including capped episodes. This is not a held-out benchmark. More training does not guarantee a better policy: compare saved agents using the same unused evaluation seeds.
 

@@ -69,7 +69,9 @@ def command_parser():
     budget.add_argument('--steps', type=positive, help='minimum additional moves; finishes the last episode')
     training.add_argument('--seed', type=int, help='initial training RNG seed (default: 42)')
     training.add_argument('--max-steps', type=positive, help='per-episode move cap (default: 300)')
-    training.add_argument('--alpha', type=float, help='learning rate (default: 0.035)')
+    training.add_argument('--algorithm', choices=('td', 'sarsa'), help='update rule for a new agent (default: td); resume inherits it')
+    training.add_argument('--alpha', type=float, help='base learning rate (default: 0.035)')
+    training.add_argument('--alpha-count-c', type=float, help='C in alpha * C / (C + prior visits); 0 uses constant alpha (default)')
     training.add_argument('--gamma', type=float, help='reward discount (default: 0.95)')
     training.add_argument('--epsilon-start', type=float, help='initial exploration probability (default: 0.35)')
     training.add_argument('--epsilon-end', type=float, help='final exploration probability (default: 0.05)')
@@ -113,7 +115,7 @@ def run_training(args):
         raise ValueError(f'No checkpoint to resume at {path}; omit --resume to create it')
     if exists and (args.from_scratch or args.init_from):
         raise ValueError(f'Checkpoint already exists at {path}; choose a new agent name')
-    settings = {key: getattr(args, key) for key in ('seed', 'alpha', 'gamma', 'max_steps',
+    settings = {key: getattr(args, key) for key in ('seed', 'alpha', 'gamma', 'max_steps', 'algorithm', 'alpha_count_c',
                                                     'epsilon_start', 'epsilon_end', 'epsilon_decay')
                 if getattr(args, key) is not None}
     source = agent_path(args.init_from) if args.init_from else path if exists else None
@@ -124,6 +126,8 @@ def run_training(args):
             print('Legacy checkpoint: weights and totals restored; starting a new deterministic RNG stream.', flush=True)
     else:
         print(f'Training new agent: {path.stem}', flush=True)
+    schedule = f', visit decay C={trainer.alpha_count_c:g}' if trainer.alpha_count_c else ', constant alpha'
+    print(f'Algorithm: {trainer.algorithm} | alpha={trainer.alpha:g}{schedule} | gamma={trainer.model.gamma:g}', flush=True)
     initial_episodes, initial_steps = trainer.episodes, trainer.steps
     episodes = (args.episodes or 200) if args.steps is None else None
     interval = max(1, (episodes or 100) // 5)
