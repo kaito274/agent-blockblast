@@ -1,0 +1,56 @@
+# Policy and training
+
+Start with [Block Blast RL environment](rl-environment.md) for the action count, observation, and scoring rules. This page connects those mechanics to what you see in the live training window.
+
+## From observation to decision
+
+1. Enumerate only the legal `(slot, row, col)` actions.
+2. For each action, preview its immediate game points and **afterstate**: the board and combo after applying the move and clears, but **before seeing any new random tray**. The preview does not mutate the real game.
+3. Convert each afterstate into the ten features below. A linear model estimates future discounted reward as `V(afterstate) = sum(weight × feature)`. The model's value is in units of 30 game points.
+4. Rank moves by `immediate points + 30 × gamma × V(afterstate)`. With probability `epsilon` during training, pick a uniformly random **legal** action instead. In normal playback, exploration is off.
+5. Apply the chosen action to the real engine; the observed score delta, not the preview, is the reward used for learning.
+
+The agent learns the **weights**, not how the rules, actions, or scoring work. An individual positive weight is not a guarantee that maximizing just that feature helps: features are combined, and some are correlated.
+
+## The model's ten features
+
+| Feature | What it measures in the afterstate |
+|---|---|
+| Bias | Constant 1, so the model can learn an overall offset. |
+| Board density | Occupied cells divided by 64. |
+| Density squared | Board density squared, allowing a nonlinear effect of crowding. |
+| Edges between filled and free | Horizontal and vertical adjacent cell pairs with different occupancy, divided by 112. |
+| Open 2×2 areas | All-empty 2×2 windows divided by 49. |
+| Open 3×3 areas | All-empty 3×3 windows divided by 36. |
+| Open runs of four | Horizontal plus vertical all-empty length-four windows, divided by 80. Overlapping windows count separately. |
+| Combo | Combo count, capped at 24 for this feature, divided by 8. This does not cap game scoring. |
+| Combo time left | Combo countdown divided by 3 if there is an active combo, otherwise 0. |
+| Pieces left in tray | Number of unplayed pieces **immediately after the move, before any refill**, divided by 2. |
+
+## How one move updates the weights
+
+The afterstate value estimates points **after** that move; the points earned by the move itself are separate. So the next move's reward is evidence about the **previous** afterstate's value. The opening move has no prior afterstate to update.
+
+For consecutive moves, let `x_prev` be the previous afterstate's feature vector and `x_now` the new one. The model applies a temporal-difference (TD) update:
+
+```text
+target = new_move_reward / 30 + gamma × V(x_now)
+TD error = target - V(x_prev)
+weights += alpha × clip(TD error, -12, 12) × x_prev
+```
+
+`gamma` discounts future points; `alpha` is the learning rate. The clipping limit is in **model units**, before multiplying by `alpha`; it limits the effect of rare high rewards. For a game-ending move, the continuation term is zero and the final afterstate receives a separate update toward zero. A trainer-imposed move cap does not supply that terminal-zero update.
+
+## Reading the live training window
+
+Use the `--visualize` flag documented in the [README](../README.md#watch-training-live-on-the-mac).
+
+- **Board and tray:** The position **after** the latest move. Mint outlines mark placed cells that remain; gold outlines mark cells removed by a clear. The tray shows the next decision's available pieces.
+- **Explore / Exploit:** Whether this step was random or selected by the current value model. The legal-move count and estimated future points are from **before** the weight update.
+- **TD error:** The unclipped error expressed in game-point units (`30 × model error`). On a terminal step, two numbers can appear: the prior-afterstate error and the final-afterstate error. No error on an ordinary first move is expected.
+- **Weight / Change this move:** The post-update weight and signed difference from before this step. The horizontal bars show how the changes compare to each other on that move; read the numbers to compare changes across moves.
+- **Episode score:** The most recent 24 completed training episodes **in this run**, including capped episodes. This is not a held-out benchmark. More training does not guarantee a better policy: compare saved agents using the same unused evaluation seeds.
+
+Named checkpoints store weights, training settings, cumulative episode and placement counts, and RNG state. Resuming continues the exploration schedule and saves after a complete episode boundary. Visualization reads immutable training snapshots and does not alter the actions, RNG, or resulting weights.
+
+**Where to trace in code:** [`features`, move ranking, and weight update](../blockblast_rl/policy.py) → [`Trainer` and `LearningFrame`](../blockblast_rl/training.py) → [native training dashboard](../blockblast_rl/training_gui.py) → [telemetry tests](../tests/test_training_visualize.py).

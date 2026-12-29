@@ -78,6 +78,8 @@ More training is **not** guaranteed to improve a policy. Scores can fluctuate or
 
 ## What the agent learns
 
+For the full reference, see [actions, state, and reward](docs/rl-environment.md) and [how the policy learns and what the training dashboard shows](docs/policy-and-training.md).
+
 | Part | Definition |
 |---|---|
 | **State** | 8×8 occupancy grid, three tray slots, combo and its remaining lifetime. The cumulative score is logged. |
