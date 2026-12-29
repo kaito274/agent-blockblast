@@ -57,6 +57,13 @@ def command_parser():
     parser = argparse.ArgumentParser(prog='python3 -m blockblast_rl', description=__doc__)
     subs = parser.add_subparsers(dest='command')
     subs.add_parser('gui', help='open the unified GUI dashboard (default when no command is given)')
+    mirror = subs.add_parser('mirror', help='auto-play Block Blast on macOS iPhone Mirroring')
+    mirror.add_argument('mirror_action', choices=('status', 'inspect', 'play'), default='play', nargs='?',
+                        help='status, inspect board/plan, or play live (default: play)')
+    mirror.add_argument('--agent', default='pretrained',
+                        help='checkpoint name in models/ (default: pretrained; "none" for built-in heuristic)')
+    mirror.add_argument('--rounds', type=int, default=1, help='number of 3-piece rounds (0 = until game over)')
+    mirror.add_argument('--until-game-over', action='store_true', help='keep playing until game over or fail-safe')
     training = subs.add_parser('train', help='create or resume a named agent')
     target = training.add_mutually_exclusive_group()
     target.add_argument('--agent', type=agent_name, help='checkpoint name in models/ (default: trained)')
@@ -182,6 +189,12 @@ def main(argv=None):
     try:
         if args.command in (None, 'gui'):
             load_dashboard()(MODELS_DIR)
+        elif args.command == 'mirror':
+            from .mirror import main as mirror_main
+            m_argv = [args.mirror_action]
+            if args.mirror_action == 'play':
+                m_argv.extend(['--agent', args.agent, '--rounds', '0' if args.until_game_over else str(args.rounds)])
+            mirror_main(m_argv)
         elif args.command == 'train':
             run_training(args)
         elif args.command == 'play':

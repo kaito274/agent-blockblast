@@ -1,0 +1,813 @@
+"""macOS iPhone Mirroring vision parser, closed-loop drag controller, and auto-player.
+
+Zero extra pip dependencies beyond the project's Pygame CE:
+- CoreGraphics (ctypes) locates the iPhone Mirroring window and posts smooth mouse drags.
+- macOS `screencapture` + Pygame parses the 8x8 board and 3 tray pieces directly.
+- Closed-loop visual servoing while holding the mouse guarantees exact tile placement.
+- Uses `blockblast_rl.solver.solve_board` + any trained RL checkpoint to play automatically.
+
+Permissions required in macOS System Settings -> Privacy & Security:
+  - Accessibility (for mouse drags)
+  - Screen Recording (for reading the iPhone Mirroring window)
+"""
+import argparse
+import ctypes
+import ctypes.util
+import json
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from .policy import LinearPolicy
+from .solver import solve_board
+
+CALIBRATION_PATH = Path(__file__).resolve().parents[1] / 'mirror_calibration.json'
+MODELS_DIR = Path(__file__).resolve().parents[1] / 'models'
+
+# CoreGraphics constants
+kCGEventMouseMoved = 5
+kCGEventLeftMouseDown = 1
+kCGEventLeftMouseUp = 2
+kCGEventLeftMouseDragged = 6
+kCGMouseButtonLeft = 0
+kCGHIDEventTap = 0
+kCGMouseEventDeltaX = 4
+kCGMouseEventDeltaY = 5
+kCGEventSourceStateCombinedSessionState = 0
+kVK_Escape = 53
+
+# Empirically measured iPhone Mirroring Block Blast drag response
+DEFAULT_GAIN_X = 1.22
+DEFAULT_GAIN_Y = 1.58
+DEFAULT_LIFT_Y = -70.0
+
+
+class CGPoint(ctypes.Structure):
+    _fields_ = [('x', ctypes.c_double), ('y', ctypes.c_double)]
+
+
+@dataclass(frozen=True)
+class MirrorWindow:
+    window_id: int
+    x: float
+    y: float
+    width: float
+    height: float
+
+
+@dataclass(frozen=True)
+class ParsedMirrorState:
+    board: tuple[tuple[int, ...], ...]
+    shapes: tuple  # 3-tuple of cropped 2D tuples or None
+    slot_centers: tuple  # 3-tuple of (screen_x, screen_y) or None
+    board_rect_px: tuple[int, int, int, int]  # (x0, y0, x1, y1) in captured image px
+    scale_x: float
+    scale_y: float
+
+
+def _load_cg():
+    cg = ctypes.cdll.LoadLibrary(ctypes.util.find_library('CoreGraphics'))
+    cf = ctypes.cdll.LoadLibrary(ctypes.util.find_library('CoreFoundation'))
+    app = ctypes.cdll.LoadLibrary(ctypes.util.find_library('ApplicationServices'))
+
+    app.AXIsProcessTrusted.restype = ctypes.c_bool
+
+    cg.CGEventCreate.argtypes = [ctypes.c_void_p]
+    cg.CGEventCreate.restype = ctypes.c_void_p
+    cg.CGEventGetLocation.argtypes = [ctypes.c_void_p]
+    cg.CGEventGetLocation.restype = CGPoint
+    cg.CGEventCreateMouseEvent.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, CGPoint, ctypes.c_uint32
+    ]
+    cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+    cg.CGEventSetIntegerValueField.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int64]
+    cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    cg.CGEventSourceKeyState.argtypes = [ctypes.c_int32, ctypes.c_uint16]
+    cg.CGEventSourceKeyState.restype = ctypes.c_bool
+    cg.CFRelease.argtypes = [ctypes.c_void_p]
+    cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+
+    cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+    cf.CFArrayGetCount.restype = ctypes.c_long
+    cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+    cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+    cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+    cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+    cf.CFStringGetCString.restype = ctypes.c_bool
+    cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    cf.CFNumberGetValue.restype = ctypes.c_bool
+    return cg, cf, app
+
+
+def is_accessibility_trusted():
+    _, _, app = _load_cg()
+    return bool(app.AXIsProcessTrusted())
+
+
+def mouse_position():
+    """Return current global macOS screen cursor coordinates (x, y)."""
+    cg, _, _ = _load_cg()
+    ev = cg.CGEventCreate(None)
+    try:
+        pt = cg.CGEventGetLocation(ev)
+        return pt.x, pt.y
+    finally:
+        cg.CFRelease(ev)
+
+
+def find_mirror_window():
+    """Locate the on-screen macOS iPhone Mirroring window via CoreGraphics."""
+    cg, cf, _ = _load_cg()
+
+    def cfstr(text):
+        return cf.CFStringCreateWithCString(None, text.encode('utf-8'), 0x08000100)
+
+    def py_str(ptr):
+        if not ptr:
+            return ''
+        buf = ctypes.create_string_buffer(256)
+        return buf.value.decode('utf-8', errors='ignore') if cf.CFStringGetCString(ptr, buf, 256, 0x08000100) else ''
+
+    def py_num(ptr):
+        if not ptr:
+            return None
+        val = ctypes.c_double()
+        return val.value if cf.CFNumberGetValue(ptr, 13, ctypes.byref(val)) else None
+
+    k_owner, k_bounds, k_num = cfstr('kCGWindowOwnerName'), cfstr('kCGWindowBounds'), cfstr('kCGWindowNumber')
+    k_x, k_y, k_w, k_h = cfstr('X'), cfstr('Y'), cfstr('Width'), cfstr('Height')
+    arr = cg.CGWindowListCopyWindowInfo(1 | 16, 0)  # kCGWindowListOptionOnScreenOnly | ExcludeDesktopElements
+    if not arr:
+        return None
+    try:
+        for i in range(cf.CFArrayGetCount(arr)):
+            entry = cf.CFArrayGetValueAtIndex(arr, i)
+            owner = py_str(cf.CFDictionaryGetValue(entry, k_owner))
+            if 'iphone mirroring' in owner.lower():
+                bounds = cf.CFDictionaryGetValue(entry, k_bounds)
+                w = py_num(cf.CFDictionaryGetValue(bounds, k_w)) or 0.0
+                h = py_num(cf.CFDictionaryGetValue(bounds, k_h)) or 0.0
+                if w > 180 and h > 350:
+                    return MirrorWindow(
+                        window_id=int(py_num(cf.CFDictionaryGetValue(entry, k_num)) or 0),
+                        x=py_num(cf.CFDictionaryGetValue(bounds, k_x)) or 0.0,
+                        y=py_num(cf.CFDictionaryGetValue(bounds, k_y)) or 0.0,
+                        width=w,
+                        height=h,
+                    )
+    finally:
+        cg.CFRelease(arr)
+    return None
+
+
+def capture_window(window, out_path):
+    """Capture the iPhone Mirroring window to PNG and return a Pygame Surface."""
+    import pygame
+
+    res = subprocess.run(
+        ['screencapture', '-x', '-o', '-l', str(window.window_id), str(out_path)],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f'screencapture failed (grant Screen Recording permission): {res.stderr.strip()}')
+    return pygame.image.load(str(out_path))
+
+
+def _color_dist(c1, c2):
+    return abs(c1[0] - c2[0]) + abs(c1[1] - c2[1]) + abs(c1[2] - c2[2])
+
+
+def _sample_bg(surf):
+    w, h = surf.get_size()
+    # Clean side margin above the board (avoids score text and heart icon).
+    samples = [
+        surf.get_at((int(w * 0.06), int(h * 0.24)))[:3],
+        surf.get_at((int(w * 0.94), int(h * 0.24)))[:3],
+        surf.get_at((int(w * 0.06), int(h * 0.70)))[:3],
+        surf.get_at((int(w * 0.94), int(h * 0.70)))[:3],
+    ]
+    return tuple(sorted(s[i] for s in samples)[len(samples) // 2] for i in range(3))
+
+
+def detect_board_rect(surf, bg=None):
+    """Auto-detect the exact square 8x8 board pixel bounds (x0, y0, x1, y1)."""
+    w, h = surf.get_size()
+    if bg is None:
+        bg = _sample_bg(surf)
+    bg_lum = sum(bg)
+
+    def is_board_pixel(c):
+        # Works whether cells are dark empty squares OR bright filled tiles!
+        return abs(sum(c) - bg_lum) > 42 or _color_dist(c, bg) > 48
+
+    # Find horizontal bounds across the central band of the board (y = 34%..62%).
+    board_cols = []
+    for x in range(int(w * 0.04), int(w * 0.96)):
+        cnt = sum(1 for y in range(int(h * 0.34), int(h * 0.62), 4) if is_board_pixel(surf.get_at((x, y))[:3]))
+        if cnt > 40:
+            board_cols.append(x)
+    if not board_cols:
+        raise RuntimeError('Could not detect the 8x8 Block Blast board in the iPhone Mirroring window.')
+    x0, x1 = min(board_cols), max(board_cols)
+    board_size = x1 - x0
+
+    # Find the clean bottom edge y1 (below y1 is pure tray background, never header/score UI),
+    # then derive y0 = y1 - board_size since the 8x8 board is a perfect square.
+    y1 = None
+    for y in range(int(h * 0.69), int(h * 0.45), -1):
+        cnt = sum(1 for x in range(x0 + 10, x1 - 10, 4) if is_board_pixel(surf.get_at((x, y))[:3]))
+        if cnt > 60:
+            y1 = y
+            break
+    if y1 is None:
+        raise RuntimeError('Could not detect the bottom edge of the 8x8 board.')
+    y0 = max(0, y1 - board_size)
+    return x0, y0, x1, y1
+
+
+def parse_mirror_surface(surf, window):
+    """Parse 8x8 board occupancy and up to 3 custom tray shapes from a window capture."""
+    w, h = surf.get_size()
+    scale_x = w / window.width
+    scale_y = h / window.height
+    bg = _sample_bg(surf)
+    bg_lum = sum(bg)
+    x0, y0, x1, y1 = detect_board_rect(surf, bg)
+    cw = (x1 - x0 + 1) / 8.0
+    ch = (y1 - y0 + 1) / 8.0
+
+    # Sample a 3x3 interior patch per cell so textured tiles (e.g. waffles with dark center dots)
+    # are never misread as empty.
+    def cell_patch(cx0, cy0, w_step, h_step):
+        return [
+            surf.get_at((int(cx0 + fx * w_step), int(cy0 + fy * h_step)))[:3]
+            for fy in (0.28, 0.50, 0.72)
+            for fx in (0.28, 0.50, 0.72)
+        ]
+
+    patches = []
+    for r in range(8):
+        for c in range(8):
+            pts = cell_patch(x0 + c * cw, y0 + r * ch, cw, ch)
+            # Median RGB of the 9 interior samples represents the cell's dominant color.
+            med = tuple(sorted(p[i] for p in pts)[4] for i in range(3))
+            patches.append((r, c, pts, med))
+    sorted_by_lum = sorted(patches, key=lambda item: sum(item[3]))
+    empty_sample = [item[3] for item in sorted_by_lum[:max(8, len(sorted_by_lum) // 3)]]
+    empty_rgb = tuple(sorted(c[i] for c in empty_sample)[len(empty_sample) // 2] for i in range(3))
+
+    board = [[0] * 8 for _ in range(8)]
+    for r, c, pts, _ in patches:
+        # Occupied if at least 4 of the 9 interior points differ clearly from empty_rgb.
+        hits = sum(
+            1 for rgb in pts
+            if _color_dist(rgb, empty_rgb) > 65 or sum(rgb) - sum(empty_rgb) > 55
+        )
+        if hits >= 4:
+            board[r][c] = 1
+
+    # Parse 3 tray slots below the board.
+    ty0 = min(h - 1, y1 + int(ch * 0.6))
+    ty1 = min(h - 1, int(h * 0.85))
+    mini_cell = cw * 0.437  # Official Block Blast tray mini-tile is ~43.7% of board cell size.
+    shapes = []
+    slot_centers = []
+    slot_x_ranges = ((0.02, 0.37), (0.37, 0.63), (0.63, 0.98))
+    for slot, (fx0, fx1) in enumerate(slot_x_ranges):
+        sx0 = int(w * fx0)
+        sx1 = int(w * fx1)
+        pts = []
+        for y in range(ty0, ty1, 2):
+            for x in range(sx0, sx1, 2):
+                rgb = surf.get_at((x, y))[:3]
+                # Bright piece pixels stand out strongly above the flat background (ignoring dark drop shadows).
+                if sum(rgb) > bg_lum + 55 or (_color_dist(rgb, bg) > 90 and sum(rgb) > bg_lum - 10):
+                    pts.append((x, y))
+        if len(pts) < 25:
+            shapes.append(None)
+            slot_centers.append(None)
+            continue
+        px0, px1 = min(p[0] for p in pts), max(p[0] for p in pts)
+        py0, py1 = min(p[1] for p in pts), max(p[1] for p in pts)
+        cols = max(1, min(5, round((px1 - px0 + 1) / mini_cell)))
+        rows = max(1, min(5, round((py1 - py0 + 1) / mini_cell)))
+        step_x = (px1 - px0 + 1) / cols
+        step_y = (py1 - py0 + 1) / rows
+        grid = []
+        for r in range(rows):
+            row_bits = []
+            for c in range(cols):
+                pts = cell_patch(px0 + c * step_x, py0 + r * step_y, step_x, step_y)
+                hits = sum(
+                    1 for rgb in pts
+                    if sum(rgb) > bg_lum + 50 or (_color_dist(rgb, bg) > 80 and sum(rgb) > bg_lum - 15)
+                )
+                row_bits.append(1 if hits >= 3 else 0)
+            grid.append(tuple(row_bits))
+        if not any(any(row) for row in grid):
+            shapes.append(None)
+            slot_centers.append(None)
+        else:
+            shapes.append(tuple(grid))
+            center_x = window.x + ((px0 + px1) / 2.0) / scale_x
+            center_y = window.y + ((py0 + py1) / 2.0) / scale_y
+            slot_centers.append((center_x, center_y))
+
+    return ParsedMirrorState(
+        board=tuple(tuple(row) for row in board),
+        shapes=tuple(shapes),
+        slot_centers=tuple(slot_centers),
+        board_rect_px=(x0, y0, x1, y1),
+        scale_x=scale_x,
+        scale_y=scale_y,
+    )
+
+
+def _post_mouse(cg, event_type, x, y, dx=0, dy=0):
+    ev = cg.CGEventCreateMouseEvent(None, event_type, CGPoint(x, y), kCGMouseButtonLeft)
+    try:
+        if dx or dy:
+            cg.CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, int(round(dx)))
+            cg.CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, int(round(dy)))
+        cg.CGEventPost(kCGHIDEventTap, ev)
+    finally:
+        cg.CFRelease(ev)
+
+
+def focus_mirror_window(window):
+    """Click a safe neutral spot above the board to bring iPhone Mirroring into focus."""
+    cg, _, app = _load_cg()
+    if not app.AXIsProcessTrusted():
+        raise PermissionError(
+            'macOS Accessibility permission is not granted.\n'
+            'Enable your terminal/app in: System Settings -> Privacy & Security -> Accessibility'
+        )
+    fx = window.x + window.width * 0.5
+    fy = window.y + window.height * 0.23
+    _post_mouse(cg, kCGEventMouseMoved, fx, fy)
+    time.sleep(0.04)
+    _post_mouse(cg, kCGEventLeftMouseDown, fx, fy)
+    time.sleep(0.04)
+    _post_mouse(cg, kCGEventLeftMouseUp, fx, fy)
+    time.sleep(0.18)
+
+
+class MirrorAborted(Exception):
+    """Raised immediately when the user presses Esc or grabs/moves the mouse during a drag."""
+
+
+def is_escape_pressed():
+    """Global macOS check for Escape key (works even when iPhone Mirroring has focus)."""
+    cg, _, _ = _load_cg()
+    return bool(cg.CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, kVK_Escape))
+
+
+def check_user_abort(expected_pos=None, takeover_px=45.0):
+    """Raise MirrorAborted if user pressed Esc, hit top-left fail-safe, or pulled the mouse away."""
+    if is_escape_pressed():
+        raise MirrorAborted('Stopped by Escape key')
+    mx, my = mouse_position()
+    if mx < 10 and my < 10:
+        raise MirrorAborted('Stopped by top-left fail-safe')
+    if expected_pos is not None:
+        if abs(mx - expected_pos[0]) > takeover_px or abs(my - expected_pos[1]) > takeover_px:
+            raise MirrorAborted('Stopped: you moved the mouse')
+
+
+def _drag_step_to(cg, cur_x, cur_y, target_x, target_y, steps=20, duration=0.25):
+    step_delay = duration / max(1, steps)
+    px, py = cur_x, cur_y
+    for i in range(1, steps + 1):
+        check_user_abort(expected_pos=(px, py))
+        t = i / steps
+        eased = 1.0 - (1.0 - t) ** 3
+        nx = cur_x + (target_x - cur_x) * eased
+        ny = cur_y + (target_y - cur_y) * eased
+        _post_mouse(cg, kCGEventLeftMouseDragged, nx, ny, dx=nx - px, dy=ny - py)
+        px, py = nx, ny
+        time.sleep(step_delay)
+    return target_x, target_y
+
+
+def _find_floating_piece_center(before_surf, mid_surf, board_rect_px, window, scale_x, scale_y,
+                                expected_size_px=None):
+    """Locate the floating piece center in screen coords by diffing mid-drag vs pre-drag.
+
+    Returns ('glow', None) if a full-row/col line-clear preview glow is detected (meaning the
+    piece is already snapped onto a valid clearing target!), or (cx, cy) / None.
+    """
+    x0, y0, x1, y1 = board_rect_px
+    # Stay strictly inside the 8x8 board so the pulsing score/heart UI above y0 never interferes.
+    pts = []
+    for y in range(y0 + 2, y1 - 2, 3):
+        for x in range(x0 + 2, x1 - 2, 3):
+            c1 = mid_surf.get_at((x, y))[:3]
+            c0 = before_surf.get_at((x, y))[:3]
+            # High threshold (>115) isolates bright floating tiles and ignores faint snap shadows.
+            if sum(c1) - sum(c0) > 115:
+                pts.append((x, y))
+    if len(pts) < 12:
+        return None
+    px0, px1 = min(p[0] for p in pts), max(p[0] for p in pts)
+    py0, py1 = min(p[1] for p in pts), max(p[1] for p in pts)
+    if expected_size_px is not None:
+        exp_w, exp_h, cell_px = expected_size_px
+        # If the bright diff suddenly spans far wider/taller than the piece itself, Block Blast
+        # is highlighting a full row/column line-clear preview — stop nudging and release!
+        if (px1 - px0) > exp_w + 1.4 * cell_px or (py1 - py0) > exp_h + 1.4 * cell_px:
+            return ('glow', None)
+    cx = window.x + ((px0 + px1) / 2.0) / scale_x
+    cy = window.y + ((py0 + py1) / 2.0) / scale_y
+    return cx, cy
+
+
+@dataclass
+class DragCalibration:
+    gain_x: float = DEFAULT_GAIN_X
+    gain_y: float = DEFAULT_GAIN_Y
+    lift_y: float = DEFAULT_LIFT_Y
+
+
+def _clamp_to_window(window, x, y):
+    return (
+        max(window.x + 3.0, min(window.x + window.width - 3.0, x)),
+        max(window.y + 50.0, min(window.y + window.height - 4.0, y)),
+    )
+
+
+def _auto_calibrate_drag(window, state, before_surf, slot, cal, tmp_path):
+    """Run a quick non-destructive 2-point mid-drag probe to re-measure gain_x, gain_y, lift_y."""
+    cg, _, _ = _load_cg()
+    sx, sy = state.slot_centers[slot]
+    bx0, by0, bx1, by1 = state.board_rect_px
+    mid_x = window.x + ((bx0 + bx1) / 2.0) / state.scale_x
+    mid_y = window.y + ((by0 + by1) / 2.0) / state.scale_y
+    # Three safe cursor positions inside the window that keep the floating piece inside the board
+    p1 = _clamp_to_window(window, mid_x - 35.0, mid_y + 95.0)
+    p2 = _clamp_to_window(window, mid_x + 35.0, mid_y + 95.0)
+    p3 = _clamp_to_window(window, mid_x + 35.0, mid_y + 145.0)
+
+    _post_mouse(cg, kCGEventMouseMoved, sx, sy)
+    time.sleep(0.05)
+    _post_mouse(cg, kCGEventLeftMouseDown, sx, sy)
+    time.sleep(0.10)
+    cx, cy = sx, sy
+    observed = []
+    for tx, ty in (p1, p2, p3):
+        cx, cy = _drag_step_to(cg, cx, cy, tx, ty, steps=18, duration=0.20)
+        time.sleep(0.14)
+        mid_surf = capture_window(window, tmp_path)
+        actual = _find_floating_piece_center(
+            before_surf, mid_surf, state.board_rect_px, window, state.scale_x, state.scale_y
+        )
+        observed.append((tx, ty, actual))
+    # Cancel drag safely back below the board
+    cx, cy = _drag_step_to(cg, cx, cy, sx, min(window.y + window.height - 15.0, sy + 40.0), steps=12, duration=0.14)
+    time.sleep(0.05)
+    _post_mouse(cg, kCGEventLeftMouseUp, cx, cy)
+    time.sleep(0.25)
+
+    (x1, y1, a1), (x2, y2, a2), (x3, y3, a3) = observed
+    if a1 and a2 and abs(x2 - x1) > 20 and abs(a2[0] - a1[0]) > 10:
+        gx = (a2[0] - a1[0]) / (x2 - x1)
+        if 0.6 <= gx <= 2.5:
+            cal.gain_x = gx
+    if a2 and a3 and abs(y3 - y2) > 20 and abs(a3[1] - a2[1]) > 10:
+        gy = (a3[1] - a2[1]) / (y3 - y2)
+        if 0.6 <= gy <= 2.8:
+            cal.gain_y = gy
+    if a2:
+        lift = a2[1] - (sy + cal.gain_y * (y2 - sy))
+        if -260.0 <= lift <= 60.0:
+            cal.lift_y = lift
+    print(f'  [auto-calibrated] gain_x={cal.gain_x:.3f}, gain_y={cal.gain_y:.3f}, lift_y={cal.lift_y:.1f}', flush=True)
+
+
+def drag_piece_closed_loop(window, state, before_surf, slot, shape, target_row, target_col,
+                           *, tmp_path, cal=None, max_iters=5, nudge_bias=(0.0, 0.0)):
+    """Grab tray slot, drag to target (row, col), visually servo while holding, then drop."""
+    if cal is None:
+        cal = DragCalibration()
+    cg, _, app = _load_cg()
+    if not app.AXIsProcessTrusted():
+        raise PermissionError('macOS Accessibility permission is not granted.')
+    sx, sy = state.slot_centers[slot]
+    bx0, by0, bx1, by1 = state.board_rect_px
+    cell_w = ((bx1 - bx0 + 1) / 8.0) / state.scale_x
+    cell_h = ((by1 - by0 + 1) / 8.0) / state.scale_y
+    h_cells, w_cells = len(shape), len(shape[0])
+
+    # Target bounding-box center of the piece in global screen coordinates.
+    target_cx = window.x + (bx0 / state.scale_x) + (target_col + w_cells / 2.0) * cell_w + nudge_bias[0]
+    target_cy = window.y + (by0 / state.scale_y) + (target_row + h_cells / 2.0) * cell_h + nudge_bias[1]
+
+    # Initial cursor destination using live calibration.
+    init_x, init_y = _clamp_to_window(
+        window,
+        sx + (target_cx - sx) / cal.gain_x,
+        sy + (target_cy - sy - cal.lift_y) / cal.gain_y,
+    )
+
+    _post_mouse(cg, kCGEventMouseMoved, sx, sy)
+    time.sleep(0.05)
+    _post_mouse(cg, kCGEventLeftMouseDown, sx, sy)
+    time.sleep(0.10)
+    cur_x, cur_y = sx, sy
+    try:
+        cur_x, cur_y = _drag_step_to(cg, sx, sy, init_x, init_y, steps=26, duration=0.32)
+
+        cell_px = (bx1 - bx0 + 1) / 8.0
+        expected_size_px = (w_cells * cell_px, h_cells * cell_px, cell_px)
+        prev_cursor, prev_actual = None, None
+        for _ in range(max_iters):
+            check_user_abort(expected_pos=(cur_x, cur_y))
+            time.sleep(0.11)
+            mid_surf = capture_window(window, tmp_path)
+            actual = _find_floating_piece_center(
+                before_surf, mid_surf, state.board_rect_px, window, state.scale_x, state.scale_y,
+                expected_size_px=expected_size_px,
+            )
+            if actual is None or actual[0] == 'glow':
+                break
+            # Online gain refinement from consecutive servo steps.
+            if prev_cursor is not None and prev_actual is not None:
+                dcx, dcy = cur_x - prev_cursor[0], cur_y - prev_cursor[1]
+                dax, day = actual[0] - prev_actual[0], actual[1] - prev_actual[1]
+                if abs(dcx) > 12 and abs(dax) > 6 and 0.6 <= dax / dcx <= 2.5:
+                    cal.gain_x = 0.7 * cal.gain_x + 0.3 * (dax / dcx)
+                if abs(dcy) > 12 and abs(day) > 6 and 0.6 <= day / dcy <= 2.8:
+                    cal.gain_y = 0.7 * cal.gain_y + 0.3 * (day / dcy)
+            err_x = target_cx - actual[0]
+            err_y = target_cy - actual[1]
+            if abs(err_x) < cell_w * 0.14 and abs(err_y) < cell_h * 0.14:
+                break
+            prev_cursor, prev_actual = (cur_x, cur_y), actual
+            dx_cmd = max(-110.0, min(110.0, err_x / cal.gain_x))
+            dy_cmd = max(-110.0, min(110.0, err_y / cal.gain_y))
+            nxt_x, nxt_y = _clamp_to_window(window, cur_x + dx_cmd, cur_y + dy_cmd)
+            if abs(nxt_x - cur_x) < 1.0 and abs(nxt_y - cur_y) < 1.0:
+                break
+            cur_x, cur_y = _drag_step_to(cg, cur_x, cur_y, nxt_x, nxt_y, steps=10, duration=0.12)
+
+        check_user_abort(expected_pos=(cur_x, cur_y))
+        time.sleep(0.14)
+        _post_mouse(cg, kCGEventLeftMouseUp, cur_x, cur_y)
+    except MirrorAborted:
+        # Always release the mouse button cleanly so nothing stays stuck held down.
+        mx, my = mouse_position()
+        _post_mouse(cg, kCGEventLeftMouseUp, mx, my)
+        raise
+
+
+def smooth_drag(start_x, start_y, end_x, end_y, *, duration=0.40, steps=28,
+                hold_down=0.08, hold_before_release=0.10):
+    """Low-level smooth interpolated left-click drag with delta fields."""
+    cg, _, app = _load_cg()
+    if not app.AXIsProcessTrusted():
+        raise PermissionError('macOS Accessibility permission is not granted.')
+    _post_mouse(cg, kCGEventMouseMoved, start_x, start_y)
+    time.sleep(0.05)
+    _post_mouse(cg, kCGEventLeftMouseDown, start_x, start_y)
+    time.sleep(hold_down)
+    _drag_step_to(cg, start_x, start_y, end_x, end_y, steps=steps, duration=duration)
+    time.sleep(hold_before_release)
+    _post_mouse(cg, kCGEventLeftMouseUp, end_x, end_y)
+
+
+def _format_board(board):
+    return '\n'.join(' '.join('■' if cell else '·' for cell in row) for row in board)
+
+
+@dataclass(frozen=True)
+class MoveVerification:
+    matched: bool
+    kind: str  # 'exact' | 'shifted' | 'vision_mismatch' | 'unchanged'
+    shift: tuple[int, int] | None  # (d_row, d_col) if shifted
+    missing_cells: tuple[tuple[int, int], ...]
+    extra_cells: tuple[tuple[int, int], ...]
+    summary: str
+
+
+def _board_to_bits(board):
+    return sum(1 << (r * 8 + c) for r, row in enumerate(board) for c, v in enumerate(row) if v)
+
+
+def _bits_to_coords(mask):
+    return tuple((idx // 8, idx % 8) for idx in range(64) if mask & (1 << idx))
+
+
+def verify_move_outcome(before_board, expected_after_bits, actual_board, step):
+    """Compare expected post-move board against reality to distinguish drag shift vs vision error."""
+    before_bits = _board_to_bits(before_board)
+    actual_bits = _board_to_bits(actual_board)
+    if actual_bits == expected_after_bits:
+        return MoveVerification(True, 'exact', None, (), (), 'Exact match with expected board')
+    if actual_bits == before_bits:
+        return MoveVerification(False, 'unchanged', None, (), (), 'Board unchanged after drop')
+
+    missing = _bits_to_coords(expected_after_bits & ~actual_bits)
+    extra = _bits_to_coords(actual_bits & ~expected_after_bits)
+
+    # Check if the placed piece landed cleanly with a pure (d_row, d_col) shift (no line clears).
+    exp_added = _bits_to_coords(step.board_placed & ~step.board_before)
+    act_added = _bits_to_coords(actual_bits & ~before_bits)
+    if step.lines_cleared == 0 and len(exp_added) == len(act_added) and exp_added:
+        dr = act_added[0][0] - exp_added[0][0]
+        dc = act_added[0][1] - exp_added[0][1]
+        if all((r + dr, c + dc) in act_added for r, c in exp_added):
+            return MoveVerification(
+                False, 'shifted', (dr, dc), missing, extra,
+                f'Drag shifted by ({dr:+d} row, {dc:+d} col) -> re-tuning calibration & re-solving'
+            )
+
+    return MoveVerification(
+        False, 'vision_mismatch', None, missing, extra,
+        f'Board/tile capture mismatch ({len(missing)} missing, {len(extra)} extra) -> re-solving from reality'
+    )
+
+
+def capture_stable_state(window, shot_path, *, max_wait_frames=4, interval=0.25):
+    """Capture until two consecutive frames parse identically (waits out combo banners/animations)."""
+    prev_surf = capture_window(window, shot_path)
+    prev_state = parse_mirror_surface(prev_surf, window)
+    for _ in range(max_wait_frames - 1):
+        time.sleep(interval)
+        cur_surf = capture_window(window, shot_path)
+        cur_state = parse_mirror_surface(cur_surf, window)
+        if cur_state.board == prev_state.board and cur_state.shapes == prev_state.shapes:
+            return cur_surf, cur_state
+        prev_surf, prev_state = cur_surf, cur_state
+    return prev_surf, prev_state
+
+
+def execute_mirror_step(window, state, before_surf, step, cal, shot_path, mid_path,
+                        *, step_delay=0.50, clear_delay=0.90, max_retries=5):
+    """Execute one SolverStep on iPhone Mirroring, verify expected vs reality, and tune on drift.
+
+    Returns (succeeded: bool, new_surf, new_state, status_message: str, verification: MoveVerification | None).
+    """
+    slot = step.figure_index
+    if state.slot_centers[slot] is None:
+        return True, before_surf, state, f'Slot {slot + 1} already empty', None
+
+    biases = ((0.0, 0.0), (0.0, 0.0), (8.0, 0.0), (-8.0, 0.0), (0.0, 8.0), (0.0, -8.0))[:max_retries + 1]
+    for attempt, bias in enumerate(biases, 1):
+        try:
+            check_user_abort()
+            if attempt == 2:
+                print('  Drop missed on alive board -> re-focusing & auto-calibrating drag...', flush=True)
+                focus_mirror_window(window)
+                _auto_calibrate_drag(window, state, before_surf, slot, cal, mid_path)
+            elif attempt > 2:
+                print(f'  Retry {attempt} with micro-bias {bias}...', flush=True)
+            print(f'  Drag slot {slot + 1} -> row {step.row + 1}, col {step.col + 1} '
+                  f'(clears {step.lines_cleared})', flush=True)
+            drag_piece_closed_loop(
+                window, state, before_surf, slot, step.shape, step.row, step.col,
+                tmp_path=mid_path, cal=cal, max_iters=6 if attempt > 1 else 5, nudge_bias=bias,
+            )
+        except MirrorAborted as exc:
+            return False, before_surf, state, str(exc), None
+        time.sleep(clear_delay if step.lines_cleared else step_delay)
+        check_surf, check_state = capture_stable_state(window, shot_path, max_wait_frames=3, interval=0.20)
+        if check_state.board != state.board or check_state.shapes[slot] != state.shapes[slot]:
+            ver = verify_move_outcome(state.board, step.board_after, check_state.board, step)
+            if ver.kind == 'shifted' and ver.shift is not None:
+                # Auto-adjust lift_y when a pure vertical row shift is detected.
+                bx0, by0, bx1, by1 = state.board_rect_px
+                cell_h = ((by1 - by0 + 1) / 8.0) / state.scale_y
+                dr, _ = ver.shift
+                if dr != 0:
+                    cal.lift_y -= dr * cell_h * 0.6
+                    print(f'  [shift-tuned] dr={dr:+d} -> updated lift_y={cal.lift_y:.1f}', flush=True)
+            print(f'  [verify] {ver.summary}', flush=True)
+            return True, check_surf, check_state, ver.summary, ver
+    return False, before_surf, state, f'Slot {slot + 1} did not land after {len(biases)} attempts', None
+
+
+def play_mirror(*, agent=None, rounds=1, step_delay=0.55, clear_delay=0.95):
+    """Capture iPhone Mirroring, solve each tray with RL + safety solver, and drag pieces live.
+
+    Set rounds=0 (or None) to keep playing until game over, fail-safe, or Ctrl+C.
+    """
+    window = find_mirror_window()
+    if window is None:
+        raise RuntimeError('iPhone Mirroring window not found on screen. Open iPhone Mirroring first.')
+    policy = LinearPolicy.load(MODELS_DIR / f'{agent}.json') if agent else None
+    unlimited = not rounds or rounds <= 0
+    print(f'Connected to iPhone Mirroring (id={window.window_id}, {window.width:.0f}x{window.height:.0f})', flush=True)
+    print(f'Policy: {agent or "built-in safety heuristic"} | Rounds: {"until game over" if unlimited else rounds}', flush=True)
+    print('Fail-safe: move mouse to top-left corner (x<10, y<10) or press Ctrl+C to stop.\n', flush=True)
+
+    focus_mirror_window(window)
+    cal = DragCalibration()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        shot_path = Path(tmp) / 'board.png'
+        mid_path = Path(tmp) / 'mid.png'
+        round_idx = 0
+        consecutive_misses = 0
+        while unlimited or round_idx < rounds:
+            round_idx += 1
+            mx, my = mouse_position()
+            if mx < 10 and my < 10:
+                print('Fail-safe triggered (cursor at top-left). Stopping.')
+                return
+            surf = capture_window(window, shot_path)
+            state = parse_mirror_surface(surf, window)
+            if not any(state.shapes):
+                time.sleep(1.0)
+                surf = capture_window(window, shot_path)
+                state = parse_mirror_surface(surf, window)
+            if not any(state.shapes):
+                print(f'Round {round_idx}: No tray pieces detected (game over or ad/transition). Stopping.')
+                return
+
+            result = solve_board(state.board, state.shapes, policy=policy)
+            print(f'=== Round {round_idx} ===')
+            print(_format_board(state.board))
+            if not result.solvable:
+                print('No solvable placement sequence found (Game Over / You are cooked!). Stopping.')
+                return
+            print(f'Plan: +{result.total_reward} pts, {result.total_lines} line(s), '
+                  f'next-round safety {result.fit_count}/{result.total_standard} pieces fit', flush=True)
+
+            round_progressed = False
+            for step_num, step in enumerate(result.steps, 1):
+                if step_num > 1:
+                    surf, state = capture_stable_state(window, shot_path, max_wait_frames=3, interval=0.18)
+                ok, surf, state, msg, ver = execute_mirror_step(
+                    window, state, surf, step, cal, shot_path, mid_path,
+                    step_delay=step_delay, clear_delay=clear_delay,
+                )
+                if not ok:
+                    print(f'  Step {step_num} failed: {msg}', flush=True)
+                    break
+                round_progressed = True
+                if ver is not None and not ver.matched:
+                    # Reality differed from expected board -> abort stale remaining steps & re-solve!
+                    print('  Reality diverged from plan -> re-capturing and re-solving remaining tray.', flush=True)
+                    break
+
+            if round_progressed:
+                consecutive_misses = 0
+            else:
+                consecutive_misses += 1
+                if consecutive_misses >= 2:
+                    print('Unable to land a piece after recalibration (check window focus or overlay). Stopping.')
+                    return
+            time.sleep(0.6)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='python -m blockblast_rl.mirror', description=__doc__)
+    subs = parser.add_subparsers(dest='cmd', required=True)
+    subs.add_parser('status', help='check macOS Accessibility trust and iPhone Mirroring window')
+    subs.add_parser('inspect', help='capture iPhone Mirroring and print parsed board, 3 pieces, and solver plan')
+    play = subs.add_parser('play', help='auto-play Block Blast on iPhone Mirroring')
+    play.add_argument('--agent', default='pretrained',
+                      help='checkpoint name in models/ (default: pretrained; use "none" for built-in heuristic)')
+    play.add_argument('--rounds', type=int, default=1, help='number of 3-piece rounds (0 = until game over)')
+    play.add_argument('--until-game-over', action='store_true', help='keep playing until game over or fail-safe')
+    play.add_argument('--step-delay', type=float, default=0.55, help='pause after normal placement (seconds)')
+    play.add_argument('--clear-delay', type=float, default=0.95, help='pause after line-clearing placement (seconds)')
+
+    args = parser.parse_args(argv)
+    if args.cmd == 'status':
+        trusted = is_accessibility_trusted()
+        win = find_mirror_window()
+        x, y = mouse_position()
+        print(f'Accessibility trusted: {trusted}')
+        print(f'iPhone Mirroring window: {win}')
+        print(f'Current mouse position: ({x:.1f}, {y:.1f})')
+    elif args.cmd == 'inspect':
+        win = find_mirror_window()
+        if win is None:
+            sys.exit('iPhone Mirroring window not found on screen.')
+        with tempfile.TemporaryDirectory() as tmp:
+            surf = capture_window(win, Path(tmp) / 'inspect.png')
+            state = parse_mirror_surface(surf, win)
+        print('Parsed 8x8 board:')
+        print(_format_board(state.board))
+        for i, (sh, center) in enumerate(zip(state.shapes, state.slot_centers), 1):
+            print(f'Slot {i} (center={center}): {sh}')
+        policy = LinearPolicy.load(MODELS_DIR / 'pretrained.json') if (MODELS_DIR / 'pretrained.json').exists() else None
+        res = solve_board(state.board, state.shapes, policy=policy)
+        print(f'\nSolver plan (solvable={res.solvable}, +{res.total_reward} pts, {res.total_lines} lines, safety={res.fit_count}/40):')
+        for idx, step in enumerate(res.steps, 1):
+            print(f'  Step {idx}: slot {step.figure_index + 1} -> row {step.row + 1}, col {step.col + 1} (clears {step.lines_cleared})')
+    elif args.cmd == 'play':
+        agent = None if args.agent.lower() == 'none' else args.agent
+        rounds = 0 if args.until_game_over else args.rounds
+        play_mirror(agent=agent, rounds=rounds, step_delay=args.step_delay, clear_delay=args.clear_delay)
+
+
+if __name__ == '__main__':
+    main()
