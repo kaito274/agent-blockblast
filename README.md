@@ -33,23 +33,17 @@ Already cloned? Skip the first two lines and run the rest from the project folde
 | **Train Model** | Name an agent, choose TD or SARSA, and start with the defaults. Watch the board, rewards, and weights change as it learns. Use **Resume** later to continue the same agent. |
 | **Board Solver** | Paint a board and draw up to three pieces. Press **Enter** to see the placements. Press **Enter** again after a solution to keep the resulting board and clear the figure slots. |
 
-<details>
-<summary><strong>See the live training dashboard</strong></summary>
+### Live training dashboard
 
 ![Live training: board, latest decision, individual weight changes, and episode scores](docs/media/training.png)
 
 The latest decision shows whether the agent explored or chose its highest-ranked move. **Space** pauses, **→** steps once, and **F** fast-forwards. Use **Stop & Save** to keep a checkpoint you can open in **Use Existing Model**.
 
-</details>
-
-<details>
-<summary><strong>See a three-piece board solution</strong></summary>
+### Three-piece board solution
 
 ![Board Solver shows three placements, with the two completed rows outlined in gold](docs/media/solver.png)
 
 In this example, the square and T clear a row so the five-cell bar can fit. Gold outlines show the cleared lines before they disappear.
-
-</details>
 
 ## Under the hood
 
