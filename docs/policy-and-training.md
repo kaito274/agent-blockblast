@@ -21,9 +21,12 @@ The agent learns the **weights**, not how the rules, actions, or scoring work. A
 | Flag | New-agent default | Meaning |
 |---|---:|---|
 | `--algorithm` | `td` | Update rule: `td` or `sarsa`. |
+| `--features` | `v1` | Feature set: `v1` (10 features) or `v2` (12 features adding `isolated_holes` and `near_full_lines`). |
+| `--tray-search` | off | Plan across the deterministic remaining pieces in the current tray via beam search (also available on `play` and `evaluate`). |
 | `--alpha` | `0.035` | Base learning rate. |
 | `--alpha-count-c` | `0` | `0` keeps alpha fixed; positive `C` enables visit-based decay. |
 | `--gamma` | `0.95` | Discount for future rewards. |
+| `--reward-scale` | `30` | Game points per model value unit. |
 | `--epsilon-start` / `--epsilon-end` | `0.35` / `0.05` | Initial and final probability of choosing a random legal move. |
 | `--epsilon-decay` | `400` | Total episodes over which epsilon decays. |
 | `--episodes` / `--steps` | `200` episodes | Budget for this run; `--steps` counts real placements and finishes the last episode. |
@@ -46,6 +49,8 @@ The optional visit schedule is `alpha_effective = alpha × C / (C + N(s,a))`, wh
 | Combo | Combo count, capped at 24 for this feature, divided by 8. This does not cap game scoring. |
 | Combo time left | Combo countdown divided by 3 if there is an active combo, otherwise 0. |
 | Pieces left in tray | Number of unplayed pieces **immediately after the move, before any refill**, divided by 2. |
+| Isolated 1×1 holes (`v2`) | Empty cells completely enclosed on all 4 sides by occupied cells or board walls, divided by 16. |
+| Near-full lines (`v2`) | Rows plus columns with 6 or 7 occupied cells, divided by 16. |
 
 ## How one move updates the weights in default TD mode
 
