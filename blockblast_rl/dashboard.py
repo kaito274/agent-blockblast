@@ -8,6 +8,7 @@ import re
 from .environment import Action, Environment, SHAPES
 from .gui import BG, BOARD, CELL, GOLD, INK, MINT, MUTED, PALETTE, PANEL, blocks, draw_tile, pygame
 from .policy import EpisodePlayer, FEATURES, LinearPolicy, REWARD_SCALE
+from .solver import crop_shape, solve_board
 from .training import Trainer
 from .training_gui import GRAPH_COUNT, LABELS, ROSE
 
@@ -127,13 +128,16 @@ class MenuView:
         self.cards = (
             ('human', '1', 'Human Play',
              'Play Block Blast yourself with mouse placement, live ghost previews, and combo scoring.',
-             pygame.Rect(56, 178, 300, 352), MINT),
+             pygame.Rect(56, 152, 460, 198), MINT),
             ('train_setup', '2', 'Train Model',
              'Configure TD or SARSA, normal & advanced hyperparameters, and watch weights learn live.',
-             pygame.Rect(378, 178, 300, 352), GOLD),
+             pygame.Rect(540, 152, 460, 198), GOLD),
             ('model_select', '3', 'Use Existing Model',
              'Pick any saved checkpoint from models/ and watch it play with step and speed controls.',
-             pygame.Rect(700, 178, 300, 352), '#64a0ff'),
+             pygame.Rect(56, 372, 460, 198), '#64a0ff'),
+            ('solver', '4', 'Board Solver',
+             'Draw a custom board and 3 figures to get step-by-step optimal & safe placement advice.',
+             pygame.Rect(540, 372, 460, 198), '#ff9553'),
         )
 
     def _wrap(self, font, text, max_width):
@@ -160,6 +164,8 @@ class MenuView:
                 self.app.open_train_setup()
             elif event.key == pygame.K_3:
                 self.app.open_model_select()
+            elif event.key == pygame.K_4:
+                self.app.open_solver()
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
             for key, _, _, _, rect, _ in self.cards:
                 if rect.collidepoint(event.pos):
@@ -169,6 +175,8 @@ class MenuView:
                         self.app.open_train_setup()
                     elif key == 'model_select':
                         self.app.open_model_select()
+                    elif key == 'solver':
+                        self.app.open_solver()
                     break
         return True
 
@@ -177,27 +185,27 @@ class MenuView:
 
     def draw(self, screen, fonts):
         screen.fill(BG)
-        draw_text(screen, fonts['hero'], 'Block Blast', SIZE[0] // 2, 48, INK, center=True)
-        draw_text(screen, fonts['small'], 'RL STUDIO  ·  PLAY, TRAIN & WATCH IN ONE DASHBOARD',
-                  SIZE[0] // 2, 108, MUTED, center=True)
+        draw_text(screen, fonts['hero'], 'Block Blast', SIZE[0] // 2, 34, INK, center=True)
+        draw_text(screen, fonts['small'], 'RL STUDIO  ·  PLAY, TRAIN, WATCH & SOLVE IN ONE DASHBOARD',
+                  SIZE[0] // 2, 92, MUTED, center=True)
         mouse = pygame.mouse.get_pos()
         for _, hotkey, title, desc, rect, accent in self.cards:
             hovered = rect.collidepoint(mouse)
             pygame.draw.rect(screen, '#1d375c' if hovered else PANEL, rect, border_radius=16)
             pygame.draw.rect(screen, accent if hovered else BORDER, rect, 2 if hovered else 1, border_radius=16)
-            badge = pygame.Rect(rect.x + 24, rect.y + 24, 38, 38)
+            badge = pygame.Rect(rect.x + 22, rect.y + 20, 36, 36)
             pygame.draw.rect(screen, BOARD, badge, border_radius=10)
             pygame.draw.rect(screen, accent, badge, 2, border_radius=10)
-            draw_text(screen, fonts['section'], hotkey, badge.centerx, badge.y + 7, accent, center=True)
-            draw_text(screen, fonts['section'], title, rect.x + 24, rect.y + 84, INK)
-            for idx, line in enumerate(self._wrap(fonts['body'], desc, rect.width - 48)):
-                draw_text(screen, fonts['body'], line, rect.x + 24, rect.y + 132 + idx * 28, MUTED)
-            cta = pygame.Rect(rect.x + 24, rect.bottom - 66, rect.width - 48, 42)
-            draw_button(screen, fonts['body'], cta, 'Open', accent=hovered, hover=hovered)
+            draw_text(screen, fonts['section'], hotkey, badge.centerx, badge.y + 6, accent, center=True)
+            draw_text(screen, fonts['section'], title, rect.x + 70, rect.y + 26, INK)
+            for idx, line in enumerate(self._wrap(fonts['body'], desc, rect.width - 44)):
+                draw_text(screen, fonts['body'], line, rect.x + 22, rect.y + 74 + idx * 26, MUTED)
+            cta = pygame.Rect(rect.x + 22, rect.bottom - 52, 132, 36)
+            draw_button(screen, fonts['small'], cta, 'Open', accent=hovered, hover=hovered)
         models = list_models(self.app.models_dir)
         draw_text(screen, fonts['small'],
-                  f'{len(models)} saved checkpoint(s) in {self.app.models_dir.name}/  ·  Press 1–3 or click a card  ·  Esc to quit',
-                  SIZE[0] // 2, 588, MUTED, center=True)
+                  f'{len(models)} saved checkpoint(s) in {self.app.models_dir.name}/  ·  Press 1–4 or click a card  ·  Esc to quit',
+                  SIZE[0] // 2, 608, MUTED, center=True)
 
 
 class HumanPlayView:
@@ -1307,6 +1315,317 @@ class AIPlayView:
             draw_button(screen, fonts['small'], rect, label, disabled=disabled, hover=rect.collidepoint(mouse))
 
 
+class SolverView:
+    """Custom 8x8 board + 3-figure editor with step-by-step safe placement solver."""
+    BOARD_ORIGIN = (66, 152)
+    BOARD_PITCH = 44
+    FIG_ORIGINS = ((498, 178), (674, 178), (850, 178))
+    FIG_PITCH = 28
+
+    def __init__(self, app):
+        self.app = app
+        self.models = list_models(self.app.models_dir)
+        # Index 0..len(models)-1 selects that model; len(models) selects built-in heuristic.
+        self.model_index = 0
+        self.board = [[0] * 8 for _ in range(8)]
+        self.figures = [[[0] * 5 for _ in range(5)] for _ in range(3)]
+        self.drag_target = None  # ('board', val) or ('fig', idx, val)
+        self.mode = 'edit'       # 'edit' | 'result'
+        self.result = None
+        self.error = ''
+        self.edit_buttons = {
+            'clear_all': pygame.Rect(36, 588, 146, 46),
+            'clear_figs': pygame.Rect(194, 588, 166, 46),
+            'solve': pygame.Rect(376, 588, 280, 46),
+            'menu': pygame.Rect(840, 588, 180, 46),
+            'model': pygame.Rect(498, 408, 492, 42),
+        }
+        self.fig_clear_buttons = [pygame.Rect(x + 25, 330, 90, 30) for x, _ in self.FIG_ORIGINS]
+        self.result_buttons = {
+            'next_turn': pygame.Rect(36, 588, 286, 46),
+            'edit': pygame.Rect(338, 588, 160, 46),
+            'clear': pygame.Rect(514, 588, 150, 46),
+            'menu': pygame.Rect(840, 588, 180, 46),
+        }
+        self.cooked_buttons = {
+            'edit': pygame.Rect(278, 446, 236, 48),
+            'clear': pygame.Rect(542, 446, 236, 48),
+            'menu': pygame.Rect(410, 514, 236, 44),
+        }
+
+    def selected_policy(self):
+        if self.model_index < len(self.models):
+            return LinearPolicy.load(self.models[self.model_index].path)
+        return None
+
+    def selected_model_label(self):
+        if self.model_index < len(self.models):
+            info = self.models[self.model_index]
+            return f'{info.name}  ({info.algorithm.upper()} · {info.feature_set})'
+        return 'Built-in safety heuristic'
+
+    def clear_all(self):
+        self.board = [[0] * 8 for _ in range(8)]
+        self.clear_figures()
+        self.error = ''
+
+    def clear_figures(self):
+        self.figures = [[[0] * 5 for _ in range(5)] for _ in range(3)]
+        self.error = ''
+
+    def apply_final_board_for_next_turn(self):
+        if self.result and self.result.solvable:
+            mask = self.result.final_board
+            self.board = [[1 if (mask & (1 << (r * 8 + c))) else 0 for c in range(8)] for r in range(8)]
+            self.clear_figures()
+            self.mode = 'edit'
+            self.result = None
+
+    def run_solve(self):
+        shapes = [crop_shape(fig) for fig in self.figures]
+        if not any(shapes):
+            self.error = 'Draw at least one figure on the right before solving.'
+            return
+        self.error = ''
+        policy = self.selected_policy()
+        self.result = solve_board(self.board, shapes, policy=policy)
+        self.mode = 'result'
+
+    def _board_cell_at(self, pos):
+        x, y = pos[0] - self.BOARD_ORIGIN[0], pos[1] - self.BOARD_ORIGIN[1]
+        if 0 <= x < 8 * self.BOARD_PITCH and 0 <= y < 8 * self.BOARD_PITCH:
+            return y // self.BOARD_PITCH, x // self.BOARD_PITCH
+        return None
+
+    def _fig_cell_at(self, pos):
+        for idx, (ox, oy) in enumerate(self.FIG_ORIGINS):
+            x, y = pos[0] - ox, pos[1] - oy
+            if 0 <= x < 5 * self.FIG_PITCH and 0 <= y < 5 * self.FIG_PITCH:
+                return idx, y // self.FIG_PITCH, x // self.FIG_PITCH
+        return None
+
+    def handle(self, event):
+        if event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_ESCAPE:
+                if self.mode == 'result':
+                    self.mode = 'edit'
+                else:
+                    self.app.open_menu()
+                return True
+            if self.mode == 'edit' and event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                self.run_solve()
+                return True
+        elif self.mode == 'edit':
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                cell = self._board_cell_at(event.pos)
+                if cell is not None:
+                    r, c = cell
+                    val = 0 if self.board[r][c] else 1
+                    self.board[r][c] = val
+                    self.drag_target = ('board', val)
+                    return True
+                fcell = self._fig_cell_at(event.pos)
+                if fcell is not None:
+                    idx, r, c = fcell
+                    val = 0 if self.figures[idx][r][c] else 1
+                    self.figures[idx][r][c] = val
+                    self.drag_target = ('fig', idx, val)
+                    return True
+            elif event.type == pygame.MOUSEMOTION and self.drag_target is not None:
+                if self.drag_target[0] == 'board':
+                    cell = self._board_cell_at(event.pos)
+                    if cell is not None:
+                        self.board[cell[0]][cell[1]] = self.drag_target[1]
+                else:
+                    fcell = self._fig_cell_at(event.pos)
+                    if fcell is not None and fcell[0] == self.drag_target[1]:
+                        self.figures[fcell[0]][fcell[1]][fcell[2]] = self.drag_target[2]
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                was_dragging = self.drag_target is not None
+                self.drag_target = None
+                if was_dragging:
+                    return True
+                pos = event.pos
+                for idx, rect in enumerate(self.fig_clear_buttons):
+                    if rect.collidepoint(pos):
+                        self.figures[idx] = [[0] * 5 for _ in range(5)]
+                        return True
+                if self.edit_buttons['clear_all'].collidepoint(pos):
+                    self.clear_all()
+                elif self.edit_buttons['clear_figs'].collidepoint(pos):
+                    self.clear_figures()
+                elif self.edit_buttons['model'].collidepoint(pos):
+                    self.model_index = (self.model_index + 1) % (len(self.models) + 1)
+                elif self.edit_buttons['solve'].collidepoint(pos):
+                    self.run_solve()
+                elif self.edit_buttons['menu'].collidepoint(pos):
+                    self.app.open_menu()
+        elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+            pos = event.pos
+            if self.result and self.result.solvable:
+                if self.result_buttons['next_turn'].collidepoint(pos):
+                    self.apply_final_board_for_next_turn()
+                elif self.result_buttons['edit'].collidepoint(pos):
+                    self.mode = 'edit'
+                elif self.result_buttons['clear'].collidepoint(pos):
+                    self.clear_all()
+                    self.mode = 'edit'
+                    self.result = None
+                elif self.result_buttons['menu'].collidepoint(pos):
+                    self.app.open_menu()
+            else:
+                if self.cooked_buttons['edit'].collidepoint(pos):
+                    self.mode = 'edit'
+                elif self.cooked_buttons['clear'].collidepoint(pos):
+                    self.clear_all()
+                    self.mode = 'edit'
+                    self.result = None
+                elif self.cooked_buttons['menu'].collidepoint(pos):
+                    self.app.open_menu()
+        return True
+
+    def tick(self, elapsed):
+        pass
+
+    def draw(self, screen, fonts):
+        screen.fill(BG)
+        if self.mode == 'edit':
+            self._draw_edit(screen, fonts)
+        elif self.result and self.result.solvable:
+            self._draw_steps(screen, fonts)
+        else:
+            self._draw_cooked(screen, fonts)
+
+    def _draw_edit(self, screen, fonts):
+        mouse = pygame.mouse.get_pos()
+        draw_text(screen, fonts['title'], 'Block Blast / Board Solver', 36, 20)
+        draw_text(screen, fonts['small'], 'FILL YOUR CURRENT BOARD AND UP TO 3 FIGURES TO GET SAFE OPTIMAL PLACEMENTS', 38, 66, MUTED)
+
+        # Left card: Initial 8x8 grid
+        pygame.draw.rect(screen, PANEL, (36, 98, 412, 464), border_radius=14)
+        draw_text(screen, fonts['section'], 'Fill the initial grid', 242, 114, INK, center=True)
+        ox, oy = self.BOARD_ORIGIN
+        pygame.draw.rect(screen, BOARD, (ox - 6, oy - 6, 8 * self.BOARD_PITCH + 10, 8 * self.BOARD_PITCH + 10), border_radius=10)
+        for r in range(8):
+            for c in range(8):
+                rect = pygame.Rect(ox + c * self.BOARD_PITCH, oy + r * self.BOARD_PITCH,
+                                   self.BOARD_PITCH - 2, self.BOARD_PITCH - 2)
+                if self.board[r][c]:
+                    draw_tile(screen, rect, '#9c77ec')
+                else:
+                    pygame.draw.rect(screen, CELL, rect, border_radius=4)
+        filled_count = sum(sum(row) for row in self.board)
+        draw_text(screen, fonts['small'], f'{filled_count}/64 cells filled  ·  Click & drag to paint',
+                  242, 524, MUTED, center=True)
+
+        # Right card: 3 custom 5x5 figures
+        pygame.draw.rect(screen, PANEL, (468, 98, 552, 464), border_radius=14)
+        draw_text(screen, fonts['section'], 'Fill the 3 figures', 744, 114, INK, center=True)
+        for idx, (fx, fy) in enumerate(self.FIG_ORIGINS):
+            draw_text(screen, fonts['body'], f'Figure {idx + 1}', fx + 70, fy - 28, MUTED, center=True)
+            pygame.draw.rect(screen, BOARD, (fx - 4, fy - 4, 5 * self.FIG_PITCH + 6, 5 * self.FIG_PITCH + 6), border_radius=8)
+            for r in range(5):
+                for c in range(5):
+                    rect = pygame.Rect(fx + c * self.FIG_PITCH, fy + r * self.FIG_PITCH,
+                                       self.FIG_PITCH - 2, self.FIG_PITCH - 2)
+                    if self.figures[idx][r][c]:
+                        draw_tile(screen, rect, '#ff9553')
+                    else:
+                        pygame.draw.rect(screen, CELL, rect, border_radius=4)
+            cbtn = self.fig_clear_buttons[idx]
+            draw_button(screen, fonts['small'], cbtn, 'Clear', hover=cbtn.collidepoint(mouse))
+
+        draw_text(screen, fonts['small'], 'Value model for board safety & scoring (click to cycle):', 498, 386, MUTED)
+        mbtn = self.edit_buttons['model']
+        draw_button(screen, fonts['body'], mbtn, self.selected_model_label(), hover=mbtn.collidepoint(mouse))
+        draw_text(screen, fonts['small'], 'Optimizes line clears, trained value, and next-round piece survival (40 shapes).',
+                  498, 466, MUTED)
+        if self.error:
+            draw_text(screen, fonts['body'], self.error, 498, 504, ROSE)
+
+        draw_button(screen, fonts['body'], self.edit_buttons['clear_all'], 'Clear All',
+                    hover=self.edit_buttons['clear_all'].collidepoint(mouse))
+        draw_button(screen, fonts['body'], self.edit_buttons['clear_figs'], 'Clear Figures',
+                    hover=self.edit_buttons['clear_figs'].collidepoint(mouse))
+        draw_button(screen, fonts['body'], self.edit_buttons['solve'], 'Solve  [Enter]',
+                    accent=True, hover=self.edit_buttons['solve'].collidepoint(mouse))
+        draw_button(screen, fonts['body'], self.edit_buttons['menu'], 'Menu  [Esc]',
+                    hover=self.edit_buttons['menu'].collidepoint(mouse))
+
+    def _draw_steps(self, screen, fonts):
+        mouse = pygame.mouse.get_pos()
+        res = self.result
+        draw_text(screen, fonts['title'], 'Placement Steps', 36, 20)
+        safety_color = MINT if res.fit_count >= 36 else GOLD if res.fit_count >= 24 else ROSE
+        summary = (f'+{res.total_reward} pts  ·  {res.total_lines} cleared line(s)  ·  '
+                   f'Next-round safety: {res.fit_count}/{res.total_standard} pieces fit ({res.critical_fit}/5 big)  ·  '
+                   f'{res.isolated_holes} isolated hole(s)')
+        draw_text(screen, fonts['small'], summary, 38, 68, safety_color)
+
+        pygame.draw.rect(screen, PANEL, (36, 100, 984, 464), border_radius=16)
+        count = len(res.steps)
+        pitch = 33
+        board_px = 8 * pitch
+        gap = 36
+        total_w = count * board_px + (count - 1) * gap
+        start_x = (SIZE[0] - total_w) // 2
+        board_y = 206
+
+        for i, step in enumerate(res.steps):
+            bx = start_x + i * (board_px + gap)
+            cx = bx + board_px // 2
+            draw_text(screen, fonts['section'], f'Step {i + 1}  (Figure {step.figure_index + 1})', cx, 126, INK, center=True)
+            line_color = GOLD if step.lines_cleared else MUTED
+            draw_text(screen, fonts['body'], f'Completed lines: {step.lines_cleared}  (+{step.reward} pts)',
+                      cx, 160, line_color, center=True)
+            pygame.draw.rect(screen, BOARD, (bx - 5, board_y - 5, board_px + 8, board_px + 8), border_radius=10)
+            placed_only = step.board_placed ^ step.board_before
+            for r in range(8):
+                for c in range(8):
+                    bit = 1 << (r * 8 + c)
+                    rect = pygame.Rect(bx + c * pitch, board_y + r * pitch, pitch - 2, pitch - 2)
+                    if placed_only & bit:
+                        draw_tile(screen, rect, '#ff9553')
+                    elif step.board_before & bit:
+                        draw_tile(screen, rect, '#64a0ff')
+                    else:
+                        pygame.draw.rect(screen, CELL, rect, border_radius=4)
+                    if step.cleared_mask & bit:
+                        pygame.draw.rect(screen, GOLD, rect, 2, border_radius=4)
+            draw_text(screen, fonts['small'], f'Row {step.row + 1}, Col {step.col + 1}',
+                      cx, board_y + board_px + 14, MUTED, center=True)
+
+        draw_text(screen, fonts['small'],
+                  'Orange = placed piece  ·  Blue = existing blocks  ·  Gold outline = cleared line(s)',
+                  SIZE[0] // 2, 528, MUTED, center=True)
+
+        draw_button(screen, fonts['body'], self.result_buttons['next_turn'], 'Next Turn (Keep Board)',
+                    accent=True, hover=self.result_buttons['next_turn'].collidepoint(mouse))
+        draw_button(screen, fonts['body'], self.result_buttons['edit'], 'Edit Board',
+                    hover=self.result_buttons['edit'].collidepoint(mouse))
+        draw_button(screen, fonts['body'], self.result_buttons['clear'], 'Clear All',
+                    hover=self.result_buttons['clear'].collidepoint(mouse))
+        draw_button(screen, fonts['body'], self.result_buttons['menu'], 'Menu  [Esc]',
+                    hover=self.result_buttons['menu'].collidepoint(mouse))
+
+    def _draw_cooked(self, screen, fonts):
+        mouse = pygame.mouse.get_pos()
+        draw_text(screen, fonts['title'], 'Block Blast / Board Solver', 36, 20)
+        card = pygame.Rect(198, 148, 660, 210)
+        pygame.draw.rect(screen, '#2c1726', card, border_radius=18)
+        pygame.draw.rect(screen, ROSE, card, 2, border_radius=18)
+        draw_text(screen, fonts['hero'], 'You are cooked!', SIZE[0] // 2, 198, ROSE, center=True)
+        draw_text(screen, fonts['body'], 'No legal placement sequence exists for these figures on this board.',
+                  SIZE[0] // 2, 286, INK, center=True)
+        draw_text(screen, fonts['section'], 'Ready for next turn?', SIZE[0] // 2, 392, MUTED, center=True)
+        draw_button(screen, fonts['body'], self.cooked_buttons['edit'], 'Edit Board',
+                    accent=True, hover=self.cooked_buttons['edit'].collidepoint(mouse))
+        draw_button(screen, fonts['body'], self.cooked_buttons['clear'], 'Clear & Start Fresh',
+                    hover=self.cooked_buttons['clear'].collidepoint(mouse))
+        draw_button(screen, fonts['body'], self.cooked_buttons['menu'], 'Back to Menu  [Esc]',
+                    hover=self.cooked_buttons['menu'].collidepoint(mouse))
+
+
 class DashboardApp:
     """Top-level unified Pygame application hosting all views."""
     def __init__(self, screen, models_dir=DEFAULT_MODELS_DIR):
@@ -1335,6 +1654,9 @@ class DashboardApp:
 
     def open_ai_play(self, checkpoint_path, seed=101, delay=0.35, max_steps=300, tray_search=False):
         self.view = AIPlayView(self, checkpoint_path, seed=seed, delay=delay, max_steps=max_steps, tray_search=tray_search)
+
+    def open_solver(self):
+        self.view = SolverView(self)
 
     def handle(self, event):
         if event.type == pygame.QUIT:
