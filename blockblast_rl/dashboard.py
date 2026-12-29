@@ -1019,7 +1019,7 @@ class LiveTrainingView:
             draw_text(screen, fonts['body'], 'A point is added at the end of each episode.', 420, 582, MUTED)
             return
         draw_text(screen, fonts['small'],
-                  f'Run min {self.run_min_score:,}  ·  Run max {self.run_max_score:,}',
+                  f'Min {self.run_min_score:,}  ·  Max {self.run_max_score:,}',
                   1008, 547, GOLD, right=True)
         values = list(self.scores)
         top = max(1, max(score for _, score in values))
