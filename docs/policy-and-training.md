@@ -22,7 +22,7 @@ The agent learns the **weights**, not how the rules, actions, or scoring work. A
 |---|---:|---|
 | `--algorithm` | `td` | Update rule: `td` or `sarsa`. |
 | `--features` | `v1` | Feature set: `v1` (10 features) or `v2` (12 features adding `isolated_holes` and `near_full_lines`). |
-| `--tray-search` | off | Plan across the deterministic remaining pieces in the current tray via beam search (also available on `play` and `evaluate`). |
+| `--tray-search` | off | Plan across the remaining pieces in the current tray via beam search. Also available on `play` and `evaluate`. |
 | `--alpha` | `0.035` | Base learning rate. |
 | `--alpha-count-c` | `0` | `0` keeps alpha fixed; positive `C` enables visit-based decay. |
 | `--gamma` | `0.95` | Discount for future rewards. |
@@ -35,7 +35,13 @@ The agent learns the **weights**, not how the rules, actions, or scoring work. A
 
 The optional visit schedule is `alpha_effective = alpha × C / (C + N(s,a))`, where `N` counts **prior** visits, so the first visit uses the base alpha. Set `--alpha 1` to match the slide's formula exactly under this counting convention. The key uses board, tray, combo, timer, and action, but not cumulative score. Counts are collected only when decay is enabled and are saved with the checkpoint. Exact repeats can be infrequent; the model generalizes through shared weights, not through a Q-table. Resume inherits the chosen rule and settings unless overridden; because `td` and `sarsa` share the same 10-feature weights, you can also switch `--algorithm` when resuming or forking with `--init-from`, then compare checkpoints side-by-side with `evaluate --agent A B`.
 
-## The model's ten features
+## Diagnosing a tray-search miss
+
+In an earlier `gameplay1` replay (seed 101, after move 30, score 901), the square at row 7, column 3 was the model's top single-move choice but left no way to finish the tray. Of 18 legal first moves, only two could finish the tray: the square at (6, 1), ranked ninth, and the T at (6, 6), ranked sixteenth. Coordinates here are one-based and mark the top-left of each piece. The old width-8 beam pruned both. Increasing just the old beam width to 9 reproduced the successful choice.
+
+The backtracking variant tested on that position chose the square at (6, 1), then the T at (6, 6), then the vertical bar at (4, 5). The last two placements clear rows 6 and 4 respectively. This completes the tray without retraining. Backtracking can find a current-tray completion when the beam misses it, but that does not guarantee the best score among all completions or account for the next random tray. Training exploration can also bypass the planner.
+
+## Model features
 
 | Feature | What it measures in the afterstate |
 |---|---|
