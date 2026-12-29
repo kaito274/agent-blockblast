@@ -69,3 +69,21 @@ class TrainingCommandTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.run_cli('train', '--agent', 'pretrained', '--episodes', '1')
         self.assertEqual(path.read_text(), 'bundled checkpoint')
+
+    def test_evaluate_compares_multiple_agents_on_same_seeds(self):
+        self.run_cli('train', '--agent', 'alpha-td', '--episodes', '2', '--max-steps', '8', '--seed', '11')
+        self.run_cli('train', '--agent', 'alpha-sarsa', '--init-from', 'alpha-td', '--algorithm', 'sarsa',
+                     '--episodes', '2', '--max-steps', '8')
+        output = self.run_cli('evaluate', '--agent', 'alpha-td', 'alpha-sarsa', '--seed', '100', '--games', '3',
+                              '--max-steps', '10')
+        lines = output.strip().splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(lines[0].startswith('alpha-td'))
+        self.assertTrue(lines[1].startswith('alpha-sarsa'))
+        self.assertTrue(lines[2].startswith('score-greedy'))
+        self.assertTrue(lines[3].startswith('random'))
+        copy_path = self.models / 'alpha-td-copy.json'
+        copy_path.write_text((self.models / 'alpha-td.json').read_text())
+        mixed = self.run_cli('evaluate', '--agents', 'alpha-td', '--model', str(copy_path),
+                             '--seed', '100', '--games', '3', '--max-steps', '10').strip().splitlines()
+        self.assertEqual(mixed[0].split(maxsplit=1)[1], mixed[1].split(maxsplit=1)[1])

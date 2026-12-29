@@ -79,11 +79,15 @@ def command_parser():
     training.add_argument('--visualize', action='store_true', help='show the live game and weight changes in the Mac GUI')
     training.add_argument('--viz-delay', type=float, default=0.20, help='seconds per move while visualizing')
     play = subs.add_parser('play', help='watch a checkpoint play in a native window')
-    evaluate = subs.add_parser('evaluate', help='compare a checkpoint with greedy and random')
+    play_source = play.add_mutually_exclusive_group()
+    play_source.add_argument('--agent', type=agent_name, help='checkpoint name in models/ (default: pretrained)')
+    play_source.add_argument('--model', type=Path, help='explicit checkpoint path instead of an agent name')
+    evaluate = subs.add_parser('evaluate', help='compare one or more checkpoints with greedy and random')
+    evaluate.add_argument('--agent', '--agents', dest='agents', action='extend', nargs='+', type=agent_name,
+                          help='one or more checkpoint names in models/ (default: pretrained)')
+    evaluate.add_argument('--model', '--models', dest='models', action='extend', nargs='+', type=Path,
+                          help='one or more explicit checkpoint paths')
     for action in (play, evaluate):
-        source = action.add_mutually_exclusive_group()
-        source.add_argument('--agent', type=agent_name, help='checkpoint name in models/ (default: pretrained)')
-        source.add_argument('--model', type=Path, help='explicit checkpoint path instead of an agent name')
         action.add_argument('--seed', type=int, default=101, help='first game seed')
         action.add_argument('--games', type=positive, default=1 if action is play else 20)
         action.add_argument('--max-steps', type=positive, default=300, help='per-game move cap')
@@ -154,34 +158,44 @@ def main(argv=None):
     try:
         if args.command == 'train':
             run_training(args)
-        else:
+        elif args.command == 'play':
             checkpoint = args.model or agent_path(args.agent or 'pretrained')
             policy = LinearPolicy.load(checkpoint)
             seeds = range(args.seed, args.seed + args.games)
-            if args.command == 'play':
-                if not math.isfinite(args.delay) or args.delay < 0:
-                    raise ValueError('delay must be nonnegative and finite')
-                if not (args.headless or args.watch):
-                    if args.games != 1:
-                        raise ValueError('Use Next seed in the window, or --headless with --games')
-                    try:
-                        from .gui import run
-                    except ModuleNotFoundError as exc:
-                        if exc.name != 'pygame':
-                            raise
-                        raise ValueError('Pygame is not installed. Use the project .venv or install requirements-gui.txt; use --headless for no window.') from exc
-                    run(policy, args.seed, args.max_steps, args.delay, checkpoint.stem)
-                    return
-                print(f'Loaded {checkpoint}', flush=True)
-                callback = show_move(args.delay) if args.watch else None
-                for seed in seeds:
-                    result = play_episode(policy, seed, args.max_steps, callback)
-                    outcome = 'game over' if result.terminated else 'move cap reached'
-                    print(f'Seed {seed}: score={result.score}, moves={result.steps}, {outcome}', flush=True)
-            else:
-                for name, agent in (('learned', policy), ('score-greedy', 'greedy'), ('random', 'random')):
-                    results = [play_episode(agent, seed, args.max_steps) for seed in seeds]
-                    print(f'{name:<13} {score_line(results)}')
+            if not math.isfinite(args.delay) or args.delay < 0:
+                raise ValueError('delay must be nonnegative and finite')
+            if not (args.headless or args.watch):
+                if args.games != 1:
+                    raise ValueError('Use Next seed in the window, or --headless with --games')
+                try:
+                    from .gui import run
+                except ModuleNotFoundError as exc:
+                    if exc.name != 'pygame':
+                        raise
+                    raise ValueError('Pygame is not installed. Use the project .venv or install requirements-gui.txt; use --headless for no window.') from exc
+                run(policy, args.seed, args.max_steps, args.delay, checkpoint.stem)
+                return
+            print(f'Loaded {checkpoint}', flush=True)
+            callback = show_move(args.delay) if args.watch else None
+            for seed in seeds:
+                result = play_episode(policy, seed, args.max_steps, callback)
+                outcome = 'game over' if result.terminated else 'move cap reached'
+                print(f'Seed {seed}: score={result.score}, moves={result.steps}, {outcome}', flush=True)
+        else:
+            checkpoints = [agent_path(name) for name in (args.agents or ())] + list(args.models or ())
+            if not checkpoints:
+                checkpoints = [agent_path('pretrained')]
+            stems = [path.stem for path in checkpoints]
+            contestants = [
+                (str(path) if stems.count(path.stem) > 1 else path.stem, LinearPolicy.load(path))
+                for path in checkpoints
+            ]
+            contestants.extend((('score-greedy', 'greedy'), ('random', 'random')))
+            seeds = range(args.seed, args.seed + args.games)
+            width = max(13, max(len(name) for name, _ in contestants))
+            for name, agent in contestants:
+                results = [play_episode(agent, seed, args.max_steps) for seed in seeds]
+                print(f'{name:<{width}} {score_line(results)}')
     except (ValueError, OSError, KeyError, TypeError, RuntimeError) as exc:
         parser.error(str(exc))
 
