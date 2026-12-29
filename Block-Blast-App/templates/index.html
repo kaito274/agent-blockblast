@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Block Blast</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+    <script defer src="{{ url_for('static', filename='script.js') }}"></script>
+</head>
+<body>
+    <main class="shell">
+        <header class="titlebar">
+            <div><h1>Block Blast</h1><p class="mode">Classic puzzle · Local edition</p></div>
+            <button type="button" id="reset" class="reset">New game</button>
+        </header>
+        <section class="stage" aria-label="Play Block Blast">
+            <div class="playfield">
+                <div class="hud">
+                    <p>Score <strong id="score" aria-live="polite">0</strong></p>
+                    <p>Best <strong id="best">0</strong></p>
+                </div>
+                <div id="board" aria-label="8 by 8 game board"></div>
+                <div id="actions" aria-label="Pieces">
+                    <button type="button" class="tray" id="action1" aria-label="Piece 1" aria-pressed="false"></button>
+                    <button type="button" class="tray" id="action2" aria-label="Piece 2" aria-pressed="false"></button>
+                    <button type="button" class="tray" id="action3" aria-label="Piece 3" aria-pressed="false"></button>
+                </div>
+            </div>
+            <p id="hint" role="status">Pick a piece, then click a square or drag it onto the board.</p>
+        </section>
+    </main>
+</body>
+</html>

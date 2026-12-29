@@ -1,0 +1,35 @@
+{
+  "format": "blockblast-afterstate-td-v1",
+  "features": [
+    "bias",
+    "density",
+    "density_squared",
+    "edges",
+    "open_2x2",
+    "open_3x3",
+    "open_runs",
+    "combo",
+    "combo_time",
+    "pieces_left"
+  ],
+  "gamma": 0.95,
+  "weights": [
+    3.1425067671545057,
+    0.6345486830334158,
+    -1.9689092615453765,
+    -1.2192607765005026,
+    3.648310902401699,
+    -0.9403846596561275,
+    0.9402426776672279,
+    1.968833383851533,
+    0.7260087531549944,
+    -0.6584150151231862
+  ],
+  "metadata": {
+    "episodes": 400,
+    "training_seed": 42,
+    "max_steps": 300,
+    "alpha": 0.035,
+    "training_moves": 11659
+  }
+}
