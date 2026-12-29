@@ -1,12 +1,12 @@
-"""Exercise the cloned engine headless, with no third-party dependencies."""
+"""Exercise the vendored engine headless, with no third-party dependencies."""
 import random
 import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'Block-Blast-App'))
-from game import BlockBlast
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from blockblast_rl.engine import BlockBlast
 
 
 def legal_moves(game):
@@ -64,7 +64,7 @@ class GameApiSmoke(unittest.TestCase):
         self.assertTrue(game.placePiece(0, 0, 0))
         self.assertTrue(game.placePiece(1, 2, 0))
         self.assertEqual(game.actions, [-1, -1, 36])
-        with patch('game.randint', side_effect=[4, 8, 12]):
+        with patch('blockblast_rl.engine.randint', side_effect=[4, 8, 12]):
             self.assertTrue(game.placePiece(2, 4, 0))
         self.assertEqual(game.actions, [4, 8, 12])
 

@@ -1,17 +1,10 @@
 """Seeded access to the existing game plus a fast, read-only lookahead."""
 from copy import deepcopy
 from dataclasses import dataclass
-from importlib.util import module_from_spec, spec_from_file_location
-from pathlib import Path
 from random import Random
 from typing import NamedTuple
 
-engine_path = Path(__file__).resolve().parents[1] / 'Block-Blast-App' / 'game.py'
-if not engine_path.is_file():
-    raise ImportError(f'Clone Block-Blast-App alongside blockblast_rl: {engine_path} is missing')
-_spec = spec_from_file_location('_blockblast_upstream', engine_path)
-_engine = module_from_spec(_spec)
-_spec.loader.exec_module(_engine)
+from .engine import BlockBlast
 
 SIZE = 8
 FULL = (1 << 64) - 1
@@ -19,7 +12,7 @@ ROWS = tuple(255 << (SIZE * r) for r in range(SIZE))
 COLS = tuple(0x0101010101010101 << c for c in range(SIZE))
 
 
-class _SeededGame(_engine.BlockBlast):
+class _SeededGame(BlockBlast):
     def __init__(self, seed):
         self.rng = Random(seed)
         super().__init__()
@@ -66,7 +59,7 @@ def pack(board):
 
 def _placement_table():
     table = {}
-    for piece, shape in _engine.BlockBlast.BLOCKS.items():
+    for piece, shape in BlockBlast.BLOCKS.items():
         h, w = len(shape), len(shape[0])
         base = pack(shape)
         table[piece] = tuple(
@@ -77,9 +70,9 @@ def _placement_table():
 
 
 PLACEMENTS = _placement_table()
-SHAPES = {piece: tuple(map(tuple, shape)) for piece, shape in _engine.BlockBlast.BLOCKS.items()}
-BLOCK_SIZES = _engine.BlockBlast.BLOCKS_SIZE
-COMBO_EXPIRE = _engine.BlockBlast.COMBO_EXPIRE
+SHAPES = {piece: tuple(map(tuple, shape)) for piece, shape in BlockBlast.BLOCKS.items()}
+BLOCK_SIZES = BlockBlast.BLOCKS_SIZE
+COMBO_EXPIRE = BlockBlast.COMBO_EXPIRE
 
 
 def _legal(pieces, board):

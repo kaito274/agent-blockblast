@@ -1,10 +1,10 @@
 # Block Blast RL
 
-Train an agent and let it play the local [Block-Blast-App](https://github.com/TonyYHL/Block-Blast-App) clone. The agent calls the same Python game engine as the browser UI. It does not use the official mobile game, a browser server, mouse automation, or screenshots.
+Train an agent and watch it play Block Blast in a native Pygame window. The project includes the Python engine from [TonyYHL/Block-Blast-App](https://github.com/TonyYHL/Block-Blast-App) under the [MIT license](blockblast_rl/ENGINE_LICENSE). The browser clone and Flask are not needed.
 
 ## Quick start
 
-Open a terminal in this folder. Keep `Block-Blast-App/` beside `blockblast_rl/`. Training and headless evaluation need only Python 3.10 or newer; the native viewer needs Python 3.11 or newer plus Pygame CE. No GPU is required.
+Open a terminal in this folder. Training and headless evaluation need only Python 3.10 or newer; the native viewer needs Python 3.11 or newer plus Pygame CE. No GPU is required.
 
 ### Watch the pretrained model in a Mac window
 
@@ -12,7 +12,7 @@ Open a terminal in this folder. Keep `Block-Blast-App/` beside `blockblast_rl/`.
 .venv/bin/python -m blockblast_rl play --seed 101
 ```
 
-This opens a native Pygame window and starts the agent. The outline shows its next move. Click **Pause**, **Step**, **Restart**, or **Next seed** (keyboard: **Space**, **Right Arrow**, **R**, **N**). Close the window or press **Esc** to exit. Use `--delay 0.8` to slow it down. The browser game stays untouched; the viewer plays a separate run using the same engine and does not update the model.
+This opens a native Pygame window and starts the agent. The outline shows its next move. Click **Pause**, **Step**, **Restart**, or **Next seed** (keyboard: **Space**, **Right Arrow**, **R**, **N**). Close the window or press **Esc** to exit. Use `--delay 0.8` to slow it down. Playback does not update the model.
 
 Pygame is already installed in this project's `.venv`. On a fresh checkout, create it once:
 
@@ -66,6 +66,7 @@ The engine provides the rules and the reward; the agent learns **which moves lea
 ```
 
 - `blockblast_rl/environment.py`: reset, observe, enumerate legal moves, step through the upstream engine.
+- `blockblast_rl/engine.py`: original Python game rules (upstream commit `05f5c37`).
 - `blockblast_rl/policy.py`: value features, learning updates, checkpoints, and episode playback.
 - `blockblast_rl/__main__.py`: `train`, `play`, and `evaluate` commands.
 - `blockblast_rl/gui.py`: native playback window; its event loop follows the [Pygame CE quick start](https://pyga.me/docs/#quick-start).
