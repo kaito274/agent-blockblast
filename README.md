@@ -6,18 +6,17 @@ Train an agent and watch it play Block Blast in a native Pygame window. The proj
 
 Open a terminal in this folder. Training and headless evaluation need only Python 3.10 or newer; the native GUI needs Python 3.11 or newer plus Pygame CE. No GPU is required.
 
-### Launch the unified GUI dashboard (recommended)
+### Launch the unified GUI dashboard 
 
 ```bash
 .venv/bin/python -m blockblast_rl
-# or explicitly:
-.venv/bin/python -m blockblast_rl gui
 ```
 
 This opens **Block Blast — RL Studio** with a main menu for everything in one window:
 - **1 · Human Play:** Play Block Blast yourself with mouse placement, live ghost previews, and combo scoring (`1`–`3` to pick a tray piece, `R` restart, `N` new seed, `Esc` menu).
 - **2 · Train Model:** Configure **Normal Options** (agent name, checkpoint mode including Auto/Scratch/Resume/Fork, algorithm `TD`/`SARSA`, episodes/steps budget, live delay) and collapsible **Advanced Options** (alpha, visit decay `C`, gamma, reward scale, epsilon start/end/decay, max steps, training seed — all pre-filled with defaults), watch live weights/errors/scores, fast-forward with `F`, and jump straight into watching the saved model play.
-- **3 · Use Existing Model:** Pick any saved checkpoint from `models/`, set seed/delay/max-steps, and watch it play with Pause, Step, Restart, Next Seed, and speed controls.
+- **3 · Use Existing Model:** Pick any saved checkpoint from `models/`, set seed/delay/max-steps (and optional tray lookahead), and watch it play with Pause, Step, Restart, Next Seed, and speed controls.
+- **4 · Board Solver:** Paint any custom 8×8 board and draw up to 3 custom figures (5×5 grids), choose a trained model or built-in heuristic, and click **Solve** to get step-by-step placement instructions (with cleared lines highlighted, next-round piece survival count out of 40 shapes, **"You are cooked!"** detection when unsolvable, and one-click **Next Turn** board carry-over).
 
 ### Watch the pretrained model directly from the CLI
 
@@ -132,4 +131,5 @@ The engine provides the rules and the reward; the agent learns **which moves lea
 - `blockblast_rl/__main__.py`: `train`, `play`, and `evaluate` commands.
 - `blockblast_rl/gui.py`: native playback window; its event loop follows the [Pygame CE quick start](https://pyga.me/docs/#quick-start).
 - `blockblast_rl/training_gui.py`: live training board, decision details, weights, and episode-score chart.
-- `blockblast_rl/dashboard.py`: unified GUI dashboard combining Human Play, Train Model (Normal + Advanced options & live monitor), and Use Existing Model.
+- `blockblast_rl/dashboard.py`: unified GUI dashboard combining Human Play, Train Model (Normal + Advanced options & live monitor), Use Existing Model, and Board Solver.
+- `blockblast_rl/solver.py`: custom board + 1–3 figure solver optimizing line clears, trained policy value, and next-round piece survival.
