@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 from random import Random
+from tempfile import NamedTemporaryFile
 
 from .environment import COLS, FULL, Environment, candidate_moves
 
@@ -65,14 +66,27 @@ class LinearPolicy:
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {'format': FORMAT, 'features': list(FEATURES), 'gamma': self.gamma,
                 'weights': self.weights, 'metadata': metadata or {}}
-        path.write_text(json.dumps(data, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+        encoded = json.dumps(data, indent=2, allow_nan=False) + '\n'
+        temp = None
+        try:
+            with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as out:
+                temp = Path(out.name)
+                out.write(encoded)
+            temp.replace(path)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
 
     @classmethod
     def load(cls, path):
+        return cls.read_checkpoint(path)[0]
+
+    @classmethod
+    def read_checkpoint(cls, path):
         data = json.loads(Path(path).read_text(encoding='utf-8'))
         if data.get('format') != FORMAT or data.get('features') != list(FEATURES):
             raise ValueError('Unsupported Block Blast checkpoint format')
-        return cls(data['weights'], data['gamma'])
+        return cls(data['weights'], data['gamma']), data.get('metadata', {})
 
 
 @dataclass(frozen=True)
@@ -134,32 +148,7 @@ def play_episode(policy, seed, max_steps=500, on_step=None):
 
 
 def train(episodes, seed, max_steps=400, alpha=0.035, gamma=0.95, on_episode=None):
-    _positive(max_steps)
-    if episodes < 1 or not 0 < alpha <= 1:
-        raise ValueError('episodes must be positive and alpha must be in (0, 1]')
-    model = LinearPolicy(gamma=gamma)
-    rng = Random(seed)
-    results = []
-    for i in range(episodes):
-        env = Environment(rng.getrandbits(64))
-        obs = env.observation()
-        previous = None
-        epsilon = 0.35 - 0.30 * i / max(1, episodes - 1)
-        for steps in range(1, max_steps + 1):
-            move, vector = model.choose(list(candidate_moves(obs)), rng, epsilon)
-            result = env.step(move.action)
-            obs = result.observation
-            # Learn the return after the prior placement: next reward plus the
-            # learned continuation value of the current (actually visited) afterstate.
-            if previous is not None:
-                continuation = 0 if result.terminated else model.value(vector)
-                model.update(previous, result.reward / REWARD_SCALE + gamma * continuation, alpha)
-            if result.terminated:
-                model.update(vector, 0.0, alpha)
-                break
-            previous = vector
-        episode = Episode(obs.score, steps, result.terminated)
-        results.append(episode)
-        if on_episode is not None:
-            on_episode(i + 1, episode)
-    return model, results
+    from .training import Trainer
+
+    trainer = Trainer(seed=seed, max_steps=max_steps, alpha=alpha, gamma=gamma)
+    return trainer.model, trainer.run(episodes=episodes, on_episode=on_episode)

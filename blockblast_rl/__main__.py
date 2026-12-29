@@ -1,14 +1,26 @@
 """Train, play, or evaluate a linear Block Blast agent from the command line."""
 import argparse
 import math
+import re
 import sys
 import time
 from pathlib import Path
 from statistics import mean, median
 
-from .policy import LinearPolicy, play_episode, train
+from .policy import LinearPolicy, play_episode
+from .training import Trainer
 
-PRETRAINED = Path(__file__).resolve().parents[1] / 'models' / 'pretrained.json'
+MODELS_DIR = Path(__file__).resolve().parents[1] / 'models'
+
+
+def agent_name(text):
+    if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', text):
+        raise argparse.ArgumentTypeError('use 1–64 lowercase letters, digits, underscores or hyphens, starting with a letter or digit')
+    return text
+
+
+def agent_path(name):
+    return MODELS_DIR / f'{name}.json'
 
 
 def positive(text):
@@ -43,17 +55,30 @@ def show_move(delay):
 def command_parser():
     parser = argparse.ArgumentParser(prog='python3 -m blockblast_rl', description=__doc__)
     subs = parser.add_subparsers(dest='command', required=True)
-    training = subs.add_parser('train', help='learn from new episodes and save weights')
-    training.add_argument('--episodes', type=positive, default=200)
-    training.add_argument('--seed', type=int, default=42, help='training RNG seed')
-    training.add_argument('--max-steps', type=positive, default=300, help='per-episode move cap')
-    training.add_argument('--alpha', type=float, default=0.035, help='learning rate')
-    training.add_argument('--gamma', type=float, default=0.95, help='reward discount')
-    training.add_argument('--output', type=Path, default=Path('models/trained.json'))
+    training = subs.add_parser('train', help='create or resume a named agent')
+    target = training.add_mutually_exclusive_group()
+    target.add_argument('--agent', type=agent_name, help='checkpoint name in models/ (default: trained)')
+    target.add_argument('--output', type=Path, help='explicit checkpoint path instead of an agent name')
+    mode = training.add_mutually_exclusive_group()
+    mode.add_argument('--resume', action='store_true', help='require an existing checkpoint')
+    mode.add_argument('--from-scratch', action='store_true', help='require a new name or output path')
+    mode.add_argument('--init-from', type=agent_name, metavar='AGENT', help='continue another agent under a new name')
+    budget = training.add_mutually_exclusive_group()
+    budget.add_argument('--episodes', type=positive, help='additional games to train (default: 200)')
+    budget.add_argument('--steps', type=positive, help='minimum additional moves; finishes the last episode')
+    training.add_argument('--seed', type=int, help='initial training RNG seed (default: 42)')
+    training.add_argument('--max-steps', type=positive, help='per-episode move cap (default: 300)')
+    training.add_argument('--alpha', type=float, help='learning rate (default: 0.035)')
+    training.add_argument('--gamma', type=float, help='reward discount (default: 0.95)')
+    training.add_argument('--epsilon-start', type=float, help='initial exploration probability (default: 0.35)')
+    training.add_argument('--epsilon-end', type=float, help='final exploration probability (default: 0.05)')
+    training.add_argument('--epsilon-decay', type=positive, help='total episodes for exploration decay (default: 400)')
     play = subs.add_parser('play', help='watch a checkpoint play in a native window')
     evaluate = subs.add_parser('evaluate', help='compare a checkpoint with greedy and random')
     for action in (play, evaluate):
-        action.add_argument('--model', type=Path, default=PRETRAINED)
+        source = action.add_mutually_exclusive_group()
+        source.add_argument('--agent', type=agent_name, help='checkpoint name in models/ (default: pretrained)')
+        source.add_argument('--model', type=Path, help='explicit checkpoint path instead of an agent name')
         action.add_argument('--seed', type=int, default=101, help='first game seed')
         action.add_argument('--games', type=positive, default=1 if action is play else 20)
         action.add_argument('--max-steps', type=positive, default=300, help='per-game move cap')
@@ -63,22 +88,51 @@ def command_parser():
     return parser
 
 
+def run_training(args):
+    path = args.output or agent_path(args.agent or 'trained')
+    pretrained = agent_path('pretrained')
+    if path.resolve() == pretrained.resolve() or (path.exists() and pretrained.exists() and path.samefile(pretrained)):
+        raise ValueError('The bundled pretrained agent is read-only. Choose a new --agent name with --init-from pretrained.')
+    exists = path.exists()
+    if args.resume and not exists:
+        raise ValueError(f'No checkpoint to resume at {path}; omit --resume to create it')
+    if exists and (args.from_scratch or args.init_from):
+        raise ValueError(f'Checkpoint already exists at {path}; choose a new agent name')
+    settings = {key: getattr(args, key) for key in ('seed', 'alpha', 'gamma', 'max_steps',
+                                                    'epsilon_start', 'epsilon_end', 'epsilon_decay')
+                if getattr(args, key) is not None}
+    source = agent_path(args.init_from) if args.init_from else path if exists else None
+    trainer = Trainer.resume(source, **settings) if source else Trainer(**settings)
+    if source:
+        print(f'Resuming {source} at {trainer.episodes} episodes and {trainer.steps} moves', flush=True)
+        if trainer.legacy_rng:
+            print('Legacy checkpoint: weights and totals restored; starting a new deterministic RNG stream.', flush=True)
+    else:
+        print(f'Training new agent: {path.stem}', flush=True)
+    initial_episodes, initial_steps = trainer.episodes, trainer.steps
+    episodes = (args.episodes or 200) if args.steps is None else None
+    interval = max(1, (episodes or 100) // 5)
+
+    def progress(i, result):
+        if i % interval == 0 or i == episodes:
+            print(f'episode {initial_episodes + i}: score={result.score}, moves={result.steps}, '
+                  f'additional moves={trainer.steps - initial_steps}', flush=True)
+
+    results = trainer.run(episodes=episodes, steps=args.steps, on_episode=progress)
+    trainer.save(path)
+    print(f'This run: {score_line(results)}')
+    print(f'Saved {path} ({trainer.episodes} total episodes, {trainer.steps} total training moves)')
+
+
 def main(argv=None):
     parser = command_parser()
     args = parser.parse_args(argv)
     try:
         if args.command == 'train':
-            def progress(i, episode):
-                if i % max(1, args.episodes // 5) == 0 or i == args.episodes:
-                    print(f'episode {i}/{args.episodes}: score={episode.score}, moves={episode.steps}', flush=True)
-            model, results = train(args.episodes, args.seed, args.max_steps, args.alpha, args.gamma, progress)
-            model.save(args.output, {'episodes': args.episodes, 'training_seed': args.seed,
-                                     'max_steps': args.max_steps, 'alpha': args.alpha,
-                                     'training_moves': sum(r.steps for r in results)})
-            print(f'Training: {score_line(results)}')
-            print(f'Saved {args.output}')
+            run_training(args)
         else:
-            policy = LinearPolicy.load(args.model)
+            checkpoint = args.model or agent_path(args.agent or 'pretrained')
+            policy = LinearPolicy.load(checkpoint)
             seeds = range(args.seed, args.seed + args.games)
             if args.command == 'play':
                 if not math.isfinite(args.delay) or args.delay < 0:
@@ -92,9 +146,9 @@ def main(argv=None):
                         if exc.name != 'pygame':
                             raise
                         raise ValueError('Pygame is not installed. Use the project .venv or install requirements-gui.txt; use --headless for no window.') from exc
-                    run(policy, args.seed, args.max_steps, args.delay, args.model.stem)
+                    run(policy, args.seed, args.max_steps, args.delay, checkpoint.stem)
                     return
-                print(f'Loaded {args.model}', flush=True)
+                print(f'Loaded {checkpoint}', flush=True)
                 callback = show_move(args.delay) if args.watch else None
                 for seed in seeds:
                     result = play_episode(policy, seed, args.max_steps, callback)

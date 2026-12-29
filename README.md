@@ -9,7 +9,7 @@ Open a terminal in this folder. Training and headless evaluation need only Pytho
 ### Watch the pretrained model in a Mac window
 
 ```bash
-.venv/bin/python -m blockblast_rl play --seed 101
+.venv/bin/python -m blockblast_rl play --agent pretrained --seed 101
 ```
 
 This opens a native Pygame window and starts the agent. The outline shows its next move. Click **Pause**, **Step**, **Restart**, or **Next seed** (keyboard: **Space**, **Right Arrow**, **R**, **N**). Close the window or press **Esc** to exit. Use `--delay 0.8` to slow it down. Playback does not update the model.
@@ -23,19 +23,34 @@ python3.13 -m venv .venv
 
 For a score-only batch, use `python3.13 -m blockblast_rl play --headless --games 5`. Add `--watch` only if you specifically want the text board in Terminal.
 
-### Train a new model, then play it
+### Create, resume, and play a named agent
 
 ```bash
-python3.13 -m blockblast_rl train --episodes 400 --seed 42 --output models/trained.json
-.venv/bin/python -m blockblast_rl play --model models/trained.json --seed 101
+# Create a new agent from zero weights, with your own hyperparameters.
+python3.13 -m blockblast_rl train --agent experiment --from-scratch --episodes 200 --seed 42 --alpha 0.02 --gamma 0.97
+
+# Continue the same agent for at least 5,000 more training moves.
+python3.13 -m blockblast_rl train --agent experiment --resume --steps 5000
+
+# Watch the selected agent in the native Mac window.
+.venv/bin/python -m blockblast_rl play --agent experiment
 ```
 
-Training starts from zero weights with exploratory moves, then saves a JSON checkpoint containing the learned weights and training settings. Use `--episodes 20` for a smaller trial. `--max-steps` caps moves per game (default 300); hitting the cap is not the same as game over. The included checkpoint is `models/pretrained.json`; the training command above leaves it alone.
+`--agent NAME` maps to `models/NAME.json`. Without `--resume` or `--from-scratch`, training creates the name if it is missing or resumes it if it exists. `--resume` requires an existing checkpoint, and `--from-scratch` refuses to overwrite one. A run saves weights, the random-number state, training settings, and cumulative episode and move counts. Resuming inherits the settings unless you override them, and exploration decay continues from the saved episode count. For a small trial, use `--episodes 20`; repeat `--episodes N` to train N additional games. `--steps N` is a minimum number of additional placements: the last episode finishes rather than stopping mid-game. `--max-steps` is the per-game cap (default: 300).
+
+To continue an existing agent **without replacing it**, train under a new name:
+
+```bash
+python3.13 -m blockblast_rl train --agent pretrained-plus --init-from pretrained --episodes 100
+```
+
+The bundled `pretrained` checkpoint is never overwritten. Older checkpoints, including that one, restore weights and totals but start a new deterministic RNG stream because they did not save the old RNG state. `--model PATH` and `--output PATH` still accept explicit checkpoint paths. Save runs for a given agent sequentially, not in parallel.
 
 ### Evaluate on the same seeds as the baselines
 
 ```bash
-python3.13 -m blockblast_rl evaluate --model models/pretrained.json --seed 1000 --games 20
+python3.13 -m blockblast_rl evaluate --agent pretrained --seed 1000 --games 20
+python3.13 -m blockblast_rl evaluate --agent experiment --seed 1000 --games 20
 ```
 
 Each policy gets the same 20 starting seeds. The score-greedy baseline chooses the highest immediate point gain. The random baseline samples uniformly from legal moves. The bundled model was trained for 400 games (11,659 moves); this small, separate evaluation produced:
@@ -46,7 +61,7 @@ Each policy gets the same 20 starting seeds. The score-greedy baseline chooses t
 | Score-greedy | 625.1 | 557.5 | 37.0 |
 | Random legal | 62.2 | 48.0 | 12.2 |
 
-No evaluated game hit the 300-move cap. These results describe this clone and this seed set, not performance on the official game.
+More training is **not** guaranteed to improve a policy. Scores can fluctuate or decline. Fork a checkpoint before further training, then compare both agents on the same evaluation seeds and keep the one that performs better. The table above is for the bundled model, on this clone and this seed set; no evaluated game hit the 300-move cap.
 
 ## What the agent learns
 
@@ -68,5 +83,6 @@ The engine provides the rules and the reward; the agent learns **which moves lea
 - `blockblast_rl/environment.py`: reset, observe, enumerate legal moves, step through the upstream engine.
 - `blockblast_rl/engine.py`: original Python game rules (upstream commit `05f5c37`).
 - `blockblast_rl/policy.py`: value features, learning updates, checkpoints, and episode playback.
+- `blockblast_rl/training.py`: resumable training, exploration scheduling, and move budgets.
 - `blockblast_rl/__main__.py`: `train`, `play`, and `evaluate` commands.
 - `blockblast_rl/gui.py`: native playback window; its event loop follows the [Pygame CE quick start](https://pyga.me/docs/#quick-start).
