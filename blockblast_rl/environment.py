@@ -113,11 +113,10 @@ class Environment:
         return deepcopy(self)
 
 
-def candidate_moves(observation):
-    """Predict immediate results without mutating the game or sampling future pieces."""
-    board = pack(observation.board)
-    pieces_left = sum(piece != -1 for piece in observation.pieces) - 1
-    for slot, piece, row, col, mask, touched in _legal(observation.pieces, board):
+def candidate_moves_from_state(board, pieces, combo, combo_expires):
+    """Predict immediate results from a packed bitboard without mutating the game."""
+    pieces_left = sum(piece != -1 for piece in pieces) - 1
+    for slot, piece, row, col, mask, touched in _legal(pieces, board):
         filled = board | mask
         removed, lines = 0, 0
         for line in touched:
@@ -125,16 +124,23 @@ def candidate_moves(observation):
                 removed |= line
                 lines += 1
         after = filled ^ removed
-        combo = observation.combo
+        next_combo = combo
         reward = BLOCK_SIZES[piece]
         if lines:
             # The engine increases the multiplier once for each simultaneous line.
-            reward += 10 * (lines * combo + lines * (lines + 1) // 2)
+            reward += 10 * (lines * next_combo + lines * (lines + 1) // 2)
             reward += 300 if not after else 0
-            combo += lines
+            next_combo += lines
             expires = COMBO_EXPIRE
         else:
-            expires = observation.combo_expires - 1
+            expires = combo_expires - 1
             if expires == 0:
-                combo, expires = 0, COMBO_EXPIRE
-        yield Candidate(Action(slot, row, col), after, reward, combo, expires, pieces_left)
+                next_combo, expires = 0, COMBO_EXPIRE
+        yield Candidate(Action(slot, row, col), after, reward, next_combo, expires, pieces_left)
+
+
+def candidate_moves(observation):
+    """Predict immediate results without mutating the game or sampling future pieces."""
+    return candidate_moves_from_state(
+        pack(observation.board), observation.pieces, observation.combo, observation.combo_expires
+    )

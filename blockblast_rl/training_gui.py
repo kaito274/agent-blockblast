@@ -3,15 +3,16 @@ from collections import deque
 
 from .environment import SHAPES
 from .gui import BG, BOARD, CELL, GOLD, INK, MINT, MUTED, PALETTE, PANEL, blocks, draw_tile, pygame
-from .policy import FEATURES
+from .policy import FEATURES_V2
 
 SIZE = (1056, 676)
 ROSE = '#ffa49b'
 PITCH = 43
 GRAPH_COUNT = 24
-LABELS = dict(zip(FEATURES, ('Bias', 'Board density', 'Density squared', 'Edges between filled and free',
-                             'Open 2 × 2 areas', 'Open 3 × 3 areas', 'Open runs of four',
-                             'Combo', 'Combo time left', 'Pieces left in tray')))
+LABELS = dict(zip(FEATURES_V2, ('Bias', 'Board density', 'Density squared', 'Edges between filled and free',
+                                'Open 2 × 2 areas', 'Open 3 × 3 areas', 'Open runs of four',
+                                'Combo', 'Combo time left', 'Pieces left in tray',
+                                'Isolated 1 × 1 holes', 'Near-full lines (6–7)')))
 
 
 class TrainingWindow:
@@ -200,11 +201,14 @@ class TrainingWindow:
         if self.frame is None:
             return
         peak = max(abs(change) for change in self.frame.weight_changes)
-        for i, (feature, weight, change) in enumerate(zip(FEATURES, self.frame.weights, self.frame.weight_changes)):
-            y = 305 + 20 * i
+        names = self.frame.feature_names
+        step = 17 if len(names) > 10 else 20
+        top = 302 if len(names) > 10 else 305
+        for i, (feature, weight, change) in enumerate(zip(names, self.frame.weights, self.frame.weight_changes)):
+            y = top + step * i
             if i % 2 == 0:
-                pygame.draw.rect(self.screen, '#12243e', (414, y - 2, 601, 19), border_radius=3)
-            self.text(LABELS[feature], 420, y, 'small')
+                pygame.draw.rect(self.screen, '#12243e', (414, y - 2, 601, step - 1), border_radius=3)
+            self.text(LABELS.get(feature, feature), 420, y, 'small')
             self.text(f'{weight:+.5f}', 808, y, 'small', right=True)
             sign_color = MINT if change > 0 else ROSE if change < 0 else MUTED
             if peak and change:

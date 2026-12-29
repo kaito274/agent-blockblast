@@ -26,8 +26,8 @@ def draw_tile(screen, rect, color):
 
 
 class Viewer:
-    def __init__(self, screen, policy, seed, max_steps, delay, label='Pretrained agent'):
-        self.screen, self.policy, self.max_steps = screen, policy, max_steps
+    def __init__(self, screen, policy, seed, max_steps, delay, label='Pretrained agent', tray_search=False):
+        self.screen, self.policy, self.max_steps, self.tray_search = screen, policy, max_steps, tray_search
         self.interval = max(60, round(delay * 1000))
         self.label = label
         self.fonts = {name: pygame.font.Font(None, px) for name, px in
@@ -38,7 +38,7 @@ class Viewer:
 
     def reset(self, seed):
         self.seed = seed
-        self.player = EpisodePlayer(self.policy, seed, self.max_steps)
+        self.player = EpisodePlayer(self.policy, seed, self.max_steps, tray_search=self.tray_search)
         self.colors = {}
         self.tray_number = 0
         self.last_action = None
@@ -155,14 +155,14 @@ class Viewer:
             self.text(captions[key], (rect.x + 13, rect.y + 12), 'body', INK if enabled else MUTED)
 
 
-def run(policy, seed, max_steps, delay, label):
+def run(policy, seed, max_steps, delay, label, tray_search=False):
     # Window setup and event pumping follow https://pyga.me/docs/#quick-start.
     try:
         pygame.display.init()
         pygame.font.init()
         screen = pygame.display.set_mode(SIZE)
         pygame.display.set_caption('Block Blast — Agent Playback')
-        viewer = Viewer(screen, policy, seed, max_steps, delay, label)
+        viewer = Viewer(screen, policy, seed, max_steps, delay, label, tray_search=tray_search)
         clock = pygame.time.Clock()
         print(f'Block Blast window opened ({pygame.display.get_driver()}).', flush=True)
         while True:
