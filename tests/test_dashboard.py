@@ -51,10 +51,12 @@ class DashboardGuiTests(unittest.TestCase):
 
         def check(app, pygame):
             self.assertIsInstance(app.view, MenuView)
+            app.tick(16)
             app.draw()
             # 1 -> Human Play
             app.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_1))
             self.assertIsInstance(app.view, HumanPlayView)
+            app.tick(16)
             app.draw()
             legal_action = next(iter(app.view.legal))
             self.assertTrue(app.view.try_place(legal_action.slot, legal_action.row, legal_action.col))

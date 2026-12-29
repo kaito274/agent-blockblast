@@ -4,9 +4,14 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
+import tempfile
 
 from .environment import Action, Environment, SHAPES
 from .gui import BG, BOARD, CELL, GOLD, INK, MINT, MUTED, PALETTE, PANEL, blocks, draw_tile, pygame
+from .mirror import (
+    DragCalibration, capture_window, execute_mirror_step, find_mirror_window,
+    focus_mirror_window, is_escape_pressed, parse_mirror_surface,
+)
 from .policy import EpisodePlayer, FEATURES, LinearPolicy, REWARD_SCALE
 from .solver import crop_shape, solve_board
 from .training import Trainer
@@ -1358,25 +1363,224 @@ class SolverView:
         self.mode = 'edit'       # 'edit' | 'result'
         self.result = None
         self.error = ''
+        self.mirror_window = None
+        self.mirror_state = None
+        self.mirror_surf = None
+        self.mirror_cal = DragCalibration()
+        self.mirror_step_index = 0
+        self.mirror_step_states = []
+        self.mirror_auto = False
+        self.mirror_watch = False
+        self.mirror_cooldown = 0
+        self.mirror_mismatch_streak = 0
+        self._watch_pending_sig = None
+        self.mirror_status = ''
+        self._mirror_tmp = tempfile.TemporaryDirectory()
         self.edit_buttons = {
-            'clear_all': pygame.Rect(36, 588, 146, 46),
-            'clear_figs': pygame.Rect(194, 588, 166, 46),
-            'solve': pygame.Rect(376, 588, 280, 46),
+            'clear_all': pygame.Rect(36, 588, 134, 46),
+            'clear_figs': pygame.Rect(182, 588, 148, 46),
+            'capture': pygame.Rect(344, 588, 224, 46),
+            'solve': pygame.Rect(582, 588, 236, 46),
             'menu': pygame.Rect(840, 588, 180, 46),
             'model': pygame.Rect(498, 408, 492, 42),
         }
         self.fig_clear_buttons = [pygame.Rect(x + 25, 330, 90, 30) for x, _ in self.FIG_ORIGINS]
         self.result_buttons = {
-            'next_turn': pygame.Rect(36, 588, 286, 46),
-            'edit': pygame.Rect(338, 588, 160, 46),
-            'clear': pygame.Rect(514, 588, 150, 46),
-            'menu': pygame.Rect(840, 588, 180, 46),
+            'exec_step': pygame.Rect(36, 588, 200, 46),
+            'auto': pygame.Rect(248, 588, 168, 46),
+            'recapture': pygame.Rect(428, 588, 152, 46),
+            'next_turn': pygame.Rect(592, 588, 132, 46),
+            'edit': pygame.Rect(736, 588, 114, 46),
+            'menu': pygame.Rect(862, 588, 158, 46),
         }
         self.cooked_buttons = {
             'edit': pygame.Rect(278, 446, 236, 48),
             'clear': pygame.Rect(542, 446, 236, 48),
             'menu': pygame.Rect(410, 514, 236, 44),
         }
+
+    def _reset_mirror_steps(self):
+        count = len(self.result.steps) if (self.result and self.result.solvable) else 0
+        self.mirror_step_index = 0
+        self.mirror_step_states = ['pending'] * count
+        self.mirror_auto = False
+
+    def capture_from_iphone(self, *, auto_solve=True):
+        """Capture live iPhone Mirroring window, populate 8x8 board & 3 figures, and optionally solve."""
+        self.mirror_auto = False
+        try:
+            win = find_mirror_window()
+            if win is None:
+                self.error = 'iPhone Mirroring window not found on screen. Open it first.'
+                return False
+            shot_path = Path(self._mirror_tmp.name) / 'gui_board.png'
+            surf = capture_window(win, shot_path)
+            state = parse_mirror_surface(surf, win)
+        except (RuntimeError, OSError, PermissionError) as exc:
+            self.error = str(exc)[:90]
+            return False
+
+        self.mirror_window = win
+        self.mirror_surf = surf
+        self.mirror_state = state
+        self.board = [list(row) for row in state.board]
+        self.figures = [[[0] * 5 for _ in range(5)] for _ in range(3)]
+        for idx, sh in enumerate(state.shapes):
+            if sh is None:
+                continue
+            for r, row in enumerate(sh[:5]):
+                for c, bit in enumerate(row[:5]):
+                    self.figures[idx][r][c] = 1 if bit else 0
+        self.error = ''
+        if not any(state.shapes):
+            self.mirror_status = 'Captured board (no tray pieces detected).'
+            self.mode = 'edit'
+            return False
+        self.mirror_status = f'Captured iPhone ({win.width:.0f}x{win.height:.0f}) — Live Watch ON: drag Step 1 or click Auto.'
+        self.mirror_watch = True
+        self._watch_pending_sig = None
+        if auto_solve:
+            self.run_solve(keep_mirror=True)
+        return True
+
+    def poll_live_mirror(self):
+        """Watch live iPhone Mirroring for manual moves; auto-verify steps and advance rounds."""
+        if self.mirror_window is None or self.mirror_state is None:
+            return
+        try:
+            shot_path = Path(self._mirror_tmp.name) / 'gui_watch.png'
+            surf = capture_window(self.mirror_window, shot_path)
+            state = parse_mirror_surface(surf, self.mirror_window)
+        except (RuntimeError, OSError):
+            return
+
+        cur_sig = (state.board, state.shapes)
+        prev_sig = (self.mirror_state.board, self.mirror_state.shapes)
+        if cur_sig == prev_sig:
+            self._watch_pending_sig = None
+            return
+
+        # Require two consecutive identical captures so mid-drag frames or animations settle first.
+        if cur_sig != self._watch_pending_sig:
+            self._watch_pending_sig = cur_sig
+            return
+        self._watch_pending_sig = None
+
+        # Live board/tray has cleanly changed!
+        self.mirror_surf = surf
+        self.mirror_state = state
+
+        if self.result and self.result.solvable and self.mirror_step_index < len(self.result.steps):
+            step = self.result.steps[self.mirror_step_index]
+            slot = step.figure_index
+            expected_board = tuple(
+                tuple(1 if (step.board_after & (1 << (r * 8 + c))) else 0 for c in range(8))
+                for r in range(8)
+            )
+            # Check if the user completed the expected step (either exact board match or expected slot used).
+            slot_consumed = (state.shapes[slot] is None)
+            all_refilled = (
+                self.mirror_step_index == len(self.result.steps) - 1
+                and all(s is not None for s in state.shapes)
+            )
+            if state.board == expected_board and (slot_consumed or all_refilled):
+                self.mirror_step_states[self.mirror_step_index] = 'done'
+                self.mirror_step_index += 1
+                if self.mirror_step_index < len(self.result.steps):
+                    self.mirror_status = f'Verified Step {self.mirror_step_index}! Now place Step {self.mirror_step_index + 1}.'
+                    return
+                # Final step of this round done! If new tray already spawned, solve next round immediately.
+                if any(state.shapes):
+                    self.board = [list(row) for row in state.board]
+                    self.figures = [[[0] * 5 for _ in range(5)] for _ in range(3)]
+                    for idx, sh in enumerate(state.shapes):
+                        if sh is not None:
+                            for r, row in enumerate(sh[:5]):
+                                for c, bit in enumerate(row[:5]):
+                                    self.figures[idx][r][c] = 1 if bit else 0
+                    self.run_solve(keep_mirror=True)
+                    self.mirror_status = 'Round complete! Auto-captured & solved next round — follow Step 1.'
+                else:
+                    self.mirror_status = 'All steps verified! Waiting for next tray...'
+                return
+
+        # If all steps were already done and a new tray arrived, or user played a different move -> re-solve!
+        if any(state.shapes):
+            self.board = [list(row) for row in state.board]
+            self.figures = [[[0] * 5 for _ in range(5)] for _ in range(3)]
+            for idx, sh in enumerate(state.shapes):
+                if sh is not None:
+                    for r, row in enumerate(sh[:5]):
+                        for c, bit in enumerate(row[:5]):
+                            self.figures[idx][r][c] = 1 if bit else 0
+            self.run_solve(keep_mirror=True)
+            self.mirror_status = 'Board updated on iPhone — re-solved live! Follow Step 1.'
+
+    def execute_next_mirror_step(self):
+        """Strictly execute ONLY the current step (Step 1 before Step 2, etc.) and verify on iPhone."""
+        if not (self.result and self.result.solvable):
+            return False
+        if self.mirror_step_index >= len(self.result.steps):
+            return self.capture_from_iphone(auto_solve=True)
+        if self.mirror_window is None or self.mirror_state is None or self.mirror_surf is None:
+            if not self.capture_from_iphone(auto_solve=False):
+                return False
+        step = self.result.steps[self.mirror_step_index]
+        shot_path = Path(self._mirror_tmp.name) / 'gui_board.png'
+        mid_path = Path(self._mirror_tmp.name) / 'gui_mid.png'
+        try:
+            focus_mirror_window(self.mirror_window)
+            self.mirror_surf = capture_window(self.mirror_window, shot_path)
+            self.mirror_state = parse_mirror_surface(self.mirror_surf, self.mirror_window)
+            ok, new_surf, new_state, msg, ver = execute_mirror_step(
+                self.mirror_window, self.mirror_state, self.mirror_surf, step,
+                self.mirror_cal, shot_path, mid_path,
+            )
+        except (RuntimeError, OSError, PermissionError) as exc:
+            self.mirror_step_states[self.mirror_step_index] = 'failed'
+            self.mirror_status = f'Step {self.mirror_step_index + 1} error: {str(exc)[:70]}'
+            self.mirror_auto = False
+            return False
+
+        self.mirror_surf, self.mirror_state = new_surf, new_state
+        if ok:
+            if ver is not None and not ver.matched:
+                self.mirror_mismatch_streak += 1
+                # Reality board diverged from expected board -> NEVER play stale Step 2/3!
+                # Immediately re-populate & re-solve from the true reality board.
+                self.board = [list(row) for row in new_state.board]
+                self.figures = [[[0] * 5 for _ in range(5)] for _ in range(3)]
+                for idx, sh in enumerate(new_state.shapes):
+                    if sh is not None:
+                        for r, row in enumerate(sh[:5]):
+                            for c, bit in enumerate(row[:5]):
+                                self.figures[idx][r][c] = 1 if bit else 0
+                if any(new_state.shapes):
+                    was_auto = self.mirror_auto
+                    self.run_solve(keep_mirror=True)
+                    if self.mirror_mismatch_streak >= 2:
+                        self.mirror_auto = False
+                        self.mirror_status = f'PAUSED ({ver.kind}): {msg} — inspect board/tiles!'
+                    else:
+                        self.mirror_auto = was_auto
+                        self.mirror_status = f'Check: {msg}'
+                else:
+                    self.mirror_step_states[self.mirror_step_index] = 'done'
+                    self.mirror_step_index += 1
+                    self.mirror_status = f'Check: {msg}'
+                return True
+            self.mirror_mismatch_streak = 0
+            self.mirror_step_states[self.mirror_step_index] = 'done'
+            self.mirror_step_index += 1
+            if self.mirror_step_index >= len(self.result.steps):
+                self.mirror_status = f'All {len(self.result.steps)} step(s) verified exact! Click Capture Next Round.'
+            else:
+                self.mirror_status = f'Step {self.mirror_step_index} verified exact! Ready for Step {self.mirror_step_index + 1}.'
+            return True
+        self.mirror_step_states[self.mirror_step_index] = 'failed'
+        self.mirror_status = f'Step {self.mirror_step_index + 1} did not land ({msg}). Retry before next step.'
+        self.mirror_auto = False
+        return False
 
     def selected_policy(self):
         if self.model_index < len(self.models):
@@ -1406,7 +1610,7 @@ class SolverView:
             self.mode = 'edit'
             self.result = None
 
-    def run_solve(self):
+    def run_solve(self, *, keep_mirror=False):
         shapes = [crop_shape(fig) for fig in self.figures]
         if not any(shapes):
             self.error = 'Draw at least one figure on the right before solving.'
@@ -1415,6 +1619,12 @@ class SolverView:
         policy = self.selected_policy()
         self.result = solve_board(self.board, shapes, policy=policy)
         self.mode = 'result'
+        if not keep_mirror:
+            self.mirror_window = None
+            self.mirror_state = None
+            self.mirror_surf = None
+            self.mirror_status = ''
+        self._reset_mirror_steps()
 
     def _board_cell_at(self, pos):
         x, y = pos[0] - self.BOARD_ORIGIN[0], pos[1] - self.BOARD_ORIGIN[1]
@@ -1432,7 +1642,10 @@ class SolverView:
     def handle(self, event):
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
-                if self.mode == 'result':
+                if self.mirror_auto:
+                    self.mirror_auto = False
+                    self.mirror_status = 'Auto Mirror stopped (Esc pressed).'
+                elif self.mode == 'result':
                     self.mode = 'edit'
                 else:
                     self.app.open_menu()
@@ -1482,6 +1695,8 @@ class SolverView:
                     self.clear_all()
                 elif self.edit_buttons['clear_figs'].collidepoint(pos):
                     self.clear_figures()
+                elif self.edit_buttons['capture'].collidepoint(pos):
+                    self.capture_from_iphone(auto_solve=True)
                 elif self.edit_buttons['model'].collidepoint(pos):
                     self.model_index = (self.model_index + 1) % (len(self.models) + 1)
                 elif self.edit_buttons['solve'].collidepoint(pos):
@@ -1491,15 +1706,22 @@ class SolverView:
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
             pos = event.pos
             if self.result and self.result.solvable:
-                if self.result_buttons['next_turn'].collidepoint(pos):
+                if self.result_buttons['exec_step'].collidepoint(pos):
+                    self.mirror_auto = False
+                    self.execute_next_mirror_step()
+                elif self.result_buttons['auto'].collidepoint(pos):
+                    self.mirror_auto = not self.mirror_auto
+                    self.mirror_cooldown = 0
+                elif self.result_buttons['recapture'].collidepoint(pos):
+                    self.capture_from_iphone(auto_solve=True)
+                elif self.result_buttons['next_turn'].collidepoint(pos):
+                    self.mirror_auto = False
                     self.apply_final_board_for_next_turn()
                 elif self.result_buttons['edit'].collidepoint(pos):
+                    self.mirror_auto = False
                     self.mode = 'edit'
-                elif self.result_buttons['clear'].collidepoint(pos):
-                    self.clear_all()
-                    self.mode = 'edit'
-                    self.result = None
                 elif self.result_buttons['menu'].collidepoint(pos):
+                    self.mirror_auto = False
                     self.app.open_menu()
             else:
                 if self.cooked_buttons['edit'].collidepoint(pos):
@@ -1513,7 +1735,33 @@ class SolverView:
         return True
 
     def tick(self, elapsed):
-        pass
+        if self.mode != 'result':
+            return
+        if self.mirror_auto:
+            if is_escape_pressed():
+                self.mirror_auto = False
+                self.mirror_status = 'Auto Mirror stopped (Esc). Live Watch active — drag Step manually!'
+                return
+            self.mirror_cooldown -= elapsed
+            if self.mirror_cooldown > 0:
+                return
+            if self.result and self.result.solvable:
+                if self.mirror_step_index < len(self.result.steps):
+                    if self.execute_next_mirror_step():
+                        self.mirror_cooldown = 450
+                else:
+                    if self.capture_from_iphone(auto_solve=True) and self.result and self.result.solvable:
+                        self.mirror_auto = True
+                        self.mirror_cooldown = 600
+                    else:
+                        self.mirror_auto = False
+            return
+        # Co-pilot Live Watch: when Auto is OFF, poll iPhone every ~550ms to verify manual drags!
+        if self.mirror_watch and self.mirror_window is not None:
+            self.mirror_cooldown -= elapsed
+            if self.mirror_cooldown <= 0:
+                self.mirror_cooldown = 550
+                self.poll_live_mirror()
 
     def draw(self, screen, fonts):
         screen.fill(BG)
@@ -1575,6 +1823,8 @@ class SolverView:
                     hover=self.edit_buttons['clear_all'].collidepoint(mouse))
         draw_button(screen, fonts['body'], self.edit_buttons['clear_figs'], 'Clear Figures',
                     hover=self.edit_buttons['clear_figs'].collidepoint(mouse))
+        draw_button(screen, fonts['body'], self.edit_buttons['capture'], 'Capture iPhone',
+                    active=self.mirror_window is not None, hover=self.edit_buttons['capture'].collidepoint(mouse))
         draw_button(screen, fonts['body'], self.edit_buttons['solve'], 'Solve  [Enter]',
                     accent=True, hover=self.edit_buttons['solve'].collidepoint(mouse))
         draw_button(screen, fonts['body'], self.edit_buttons['menu'], 'Menu  [Esc]',
@@ -1602,11 +1852,23 @@ class SolverView:
         for i, step in enumerate(res.steps):
             bx = start_x + i * (board_px + gap)
             cx = bx + board_px // 2
-            draw_text(screen, fonts['section'], f'Step {i + 1}  (Figure {step.figure_index + 1})', cx, 126, INK, center=True)
-            line_color = GOLD if step.lines_cleared else MUTED
-            draw_text(screen, fonts['body'], f'Completed lines: {step.lines_cleared}  (+{step.reward} pts)',
-                      cx, 160, line_color, center=True)
+            st_flag = self.mirror_step_states[i] if i < len(self.mirror_step_states) else 'pending'
+            if st_flag == 'done':
+                badge_txt, badge_col = 'DONE', MINT
+            elif st_flag == 'failed':
+                badge_txt, badge_col = 'RETRY', ROSE
+            elif i == self.mirror_step_index:
+                badge_txt, badge_col = 'NEXT', GOLD
+            else:
+                badge_txt, badge_col = 'LOCKED', MUTED
+            draw_text(screen, fonts['section'], f'Step {i + 1} (Fig {step.figure_index + 1})', cx, 118, INK, center=True)
+            draw_text(screen, fonts['small'], f'[{badge_txt}]  Lines: {step.lines_cleared}  (+{step.reward} pts)',
+                      cx, 152, badge_col, center=True)
             pygame.draw.rect(screen, BOARD, (bx - 5, board_y - 5, board_px + 8, board_px + 8), border_radius=10)
+            if i == self.mirror_step_index and st_flag != 'done':
+                pygame.draw.rect(screen, GOLD, (bx - 6, board_y - 6, board_px + 10, board_px + 10), 2, border_radius=10)
+            elif st_flag == 'done':
+                pygame.draw.rect(screen, MINT, (bx - 6, board_y - 6, board_px + 10, board_px + 10), 2, border_radius=10)
             placed_only = step.board_placed ^ step.board_before
             for r in range(8):
                 for c in range(8):
@@ -1623,17 +1885,33 @@ class SolverView:
             draw_text(screen, fonts['small'], f'Row {step.row + 1}, Col {step.col + 1}',
                       cx, board_y + board_px + 14, MUTED, center=True)
 
-        draw_text(screen, fonts['small'],
-                  'Orange = placed piece  ·  Blue = existing blocks  ·  Gold outline = cleared line(s)',
-                  SIZE[0] // 2, 528, MUTED, center=True)
+        footer = (
+            'AUTO MIRROR RUNNING — press Esc or move mouse to stop immediately'
+            if self.mirror_auto else
+            (self.mirror_status or 'Orange = placed piece  ·  Blue = existing blocks  ·  Gold outline = cleared line(s)')
+        )
+        draw_text(screen, fonts['small'], footer[:112], SIZE[0] // 2, 528,
+                  ROSE if self.mirror_auto else (MINT if self.mirror_status else MUTED), center=True)
 
-        draw_button(screen, fonts['body'], self.result_buttons['next_turn'], 'Next Turn [Enter]',
-                    accent=True, hover=self.result_buttons['next_turn'].collidepoint(mouse))
-        draw_button(screen, fonts['body'], self.result_buttons['edit'], 'Edit Board',
+        step_label = (f'Run Step {self.mirror_step_index + 1}' if self.mirror_step_index < len(res.steps)
+                      else 'Capture Next Round')
+        draw_button(screen, fonts['body'], self.result_buttons['exec_step'], step_label,
+                    accent=True, hover=self.result_buttons['exec_step'].collidepoint(mouse))
+        auto_rect = self.result_buttons['auto']
+        if self.mirror_auto:
+            pygame.draw.rect(screen, '#7a2538', auto_rect, border_radius=8)
+            pygame.draw.rect(screen, ROSE, auto_rect, 2, border_radius=8)
+            draw_text(screen, fonts['body'], 'STOP [Esc]', auto_rect.centerx, auto_rect.y + 12, INK, center=True)
+        else:
+            draw_button(screen, fonts['body'], auto_rect, 'Auto Mirror',
+                        hover=auto_rect.collidepoint(mouse))
+        draw_button(screen, fonts['small'], self.result_buttons['recapture'], 'Re-Capture',
+                    hover=self.result_buttons['recapture'].collidepoint(mouse))
+        draw_button(screen, fonts['small'], self.result_buttons['next_turn'], 'Next Turn',
+                    hover=self.result_buttons['next_turn'].collidepoint(mouse))
+        draw_button(screen, fonts['small'], self.result_buttons['edit'], 'Edit Board',
                     hover=self.result_buttons['edit'].collidepoint(mouse))
-        draw_button(screen, fonts['body'], self.result_buttons['clear'], 'Clear All',
-                    hover=self.result_buttons['clear'].collidepoint(mouse))
-        draw_button(screen, fonts['body'], self.result_buttons['menu'], 'Menu  [Esc]',
+        draw_button(screen, fonts['small'], self.result_buttons['menu'], 'Menu  [Esc]',
                     hover=self.result_buttons['menu'].collidepoint(mouse))
 
     def _draw_cooked(self, screen, fonts):
