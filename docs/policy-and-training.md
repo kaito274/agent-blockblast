@@ -30,7 +30,7 @@ The agent learns the **weights**, not how the rules, actions, or scoring work. A
 | `--max-steps` | `300` | Move cap per episode. |
 | `--seed` | `42` | Initial training RNG seed. |
 
-The optional visit schedule is `alpha_effective = alpha × C / (C + N(s,a))`, where `N` counts **prior** visits, so the first visit uses the base alpha. Set `--alpha 1` to match the slide's formula exactly under this counting convention. The key uses board, tray, combo, timer, and action, but not cumulative score. Counts are collected only when decay is enabled and are saved with the checkpoint. Exact repeats can be infrequent; the model generalizes through shared weights, not through a Q-table. Resume inherits the chosen rule and settings unless overridden.
+The optional visit schedule is `alpha_effective = alpha × C / (C + N(s,a))`, where `N` counts **prior** visits, so the first visit uses the base alpha. Set `--alpha 1` to match the slide's formula exactly under this counting convention. The key uses board, tray, combo, timer, and action, but not cumulative score. Counts are collected only when decay is enabled and are saved with the checkpoint. Exact repeats can be infrequent; the model generalizes through shared weights, not through a Q-table. Resume inherits the chosen rule and settings unless overridden; because `td` and `sarsa` share the same 10-feature weights, you can also switch `--algorithm` when resuming or forking with `--init-from`, then compare checkpoints side-by-side with `evaluate --agent A B`.
 
 ## The model's ten features
 
@@ -67,7 +67,7 @@ Use the `--visualize` flag documented in the [README](../README.md#watch-trainin
 
 - **Board and tray:** The position **after** the latest move. Mint outlines mark placed cells that remain; gold outlines mark cells removed by a clear. The tray shows the next decision's available pieces.
 - **Explore / Exploit:** Whether this step was random or selected by the current value model. The legal-move count and estimated future points are from **before** the weight update.
-- **TD error:** The unclipped error expressed in game-point units (`30 × model error`). In default TD mode, a terminal step can display two errors, and the ordinary opening move has none. SARSA displays one action-value error per move, including the opening move.
+- **TD / SARSA error:** The unclipped error expressed in game-point units (`30 × model error`). In default TD mode, the dashboard labels it `TD error`, a terminal step can display two errors, and the ordinary opening move has none. In SARSA mode, the dashboard labels it `SARSA error` and displays one action-value error per move, including the opening move.
 - **Weight / Change this move:** The post-update weight and signed difference from before this step. The horizontal bars show how the changes compare to each other on that move; read the numbers to compare changes across moves.
 - **Episode score:** The most recent 24 completed training episodes **in this run**, including capped episodes. This is not a held-out benchmark. More training does not guarantee a better policy: compare saved agents using the same unused evaluation seeds.
 
