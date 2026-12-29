@@ -62,8 +62,22 @@ class DashboardGuiTests(unittest.TestCase):
             self.assertTrue(app.view.try_place(legal_action.slot, legal_action.row, legal_action.col))
             self.assertEqual(app.view.moves, 1)
             self.assertGreater(app.view.obs.score, 0)
+            self.assertEqual(app.view.best_score, app.view.obs.score)
+            # Test drag-and-drop from tray onto board center
+            slot = app.view.selected_slot
+            start = app.view.tray_rects[slot].center
+            drop = (app.view.ORIGIN[0] + 4 * app.view.PITCH, app.view.ORIGIN[1] + 4 * app.view.PITCH)
+            app.handle(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=start))
+            app.handle(pygame.event.Event(pygame.MOUSEMOTION, pos=drop))
+            self.assertEqual(app.view.dragging_slot, slot)
+            self.assertTrue(app.view.drag_moved)
+            app.draw()
+            app.handle(pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=drop))
+            self.assertIsNone(app.view.dragging_slot)
+            self.assertEqual(app.view.moves, 2)
             app.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_r))
             self.assertEqual(app.view.moves, 0)
+            self.assertGreater(app.view.best_score, 0)
             app.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_n))
             self.assertEqual(app.view.seed, 102)
             # Esc -> Menu

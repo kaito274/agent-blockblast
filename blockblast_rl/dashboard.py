@@ -214,17 +214,19 @@ class MenuView:
 
 
 class HumanPlayView:
-    ORIGIN = (46, 114)
-    PITCH = 48
+    CARD_RECT = pygame.Rect(188, 84, 680, 574)
+    ORIGIN = (344, 144)
+    PITCH = 46
 
     def __init__(self, app, seed=101):
         self.app = app
+        self.best_score = 0
         self.buttons = {
-            'restart': pygame.Rect(508, 420, 232, 44),
-            'next': pygame.Rect(756, 420, 232, 44),
-            'menu': pygame.Rect(508, 482, 480, 44),
+            'restart': pygame.Rect(542, 26, 110, 36),
+            'next': pygame.Rect(660, 26, 102, 36),
+            'menu': pygame.Rect(770, 26, 98, 36),
         }
-        self.tray_rects = [pygame.Rect(46 + slot * 134, 520, 126, 86) for slot in range(3)]
+        self.tray_rects = [pygame.Rect(333 + slot * 134, 530, 122, 84) for slot in range(3)]
         self.reset(seed)
 
     def reset(self, seed):
@@ -238,6 +240,15 @@ class HumanPlayView:
         self.last_reward = 0
         self.terminated = not self.legal
         self.selected_slot = self._first_available_slot()
+        self.dragging_slot = None
+        self.drag_origin = None
+        self.drag_pos = (0, 0)
+        self.drag_moved = False
+        self.clear_flash_cells = set()
+        self.clear_flash_ms = 0
+        self.popup_text = ''
+        self.popup_pos = (528, 320)
+        self.popup_ms = 0
 
     def _first_available_slot(self):
         for slot, piece in enumerate(self.obs.pieces):
@@ -248,16 +259,19 @@ class HumanPlayView:
     def slot_color(self, slot):
         return PALETTE[(self.tray_number + slot * 2) % len(PALETTE)]
 
-    def hover_anchor(self, pos):
-        if self.selected_slot is None or self.terminated:
+    def hover_anchor(self, pos, slot=None):
+        active = self.selected_slot if slot is None else slot
+        if active is None or self.terminated:
             return None
-        piece = self.obs.pieces[self.selected_slot]
+        piece = self.obs.pieces[active]
         if piece == -1:
             return None
         shape = SHAPES[piece]
         h, w = len(shape), len(shape[0])
         bx, by = pos[0] - self.ORIGIN[0], pos[1] - self.ORIGIN[1]
-        if not (0 <= bx < 8 * self.PITCH and 0 <= by < 8 * self.PITCH):
+        # Allow a generous half-cell snap margin around the board edges for smooth drag-and-drop.
+        margin = self.PITCH * 0.65
+        if not (-margin <= bx < 8 * self.PITCH + margin and -margin <= by < 8 * self.PITCH + margin):
             return None
         col = round(bx / self.PITCH - w / 2)
         row = round(by / self.PITCH - h / 2)
@@ -265,24 +279,49 @@ class HumanPlayView:
         col = max(0, min(8 - w, col))
         return row, col
 
+    def _preview_clears(self, slot, anchor):
+        """Return set of (r, c) cells that will clear if slot is placed at anchor."""
+        piece = self.obs.pieces[slot]
+        placed = set(blocks(SHAPES[piece], anchor[0], anchor[1]))
+        full_rows = {r for r in range(8) if all(self.obs.board[r][c] or (r, c) in placed for c in range(8))}
+        full_cols = {c for c in range(8) if all(self.obs.board[r][c] or (r, c) in placed for r in range(8))}
+        return {(r, c) for r in range(8) for c in range(8) if r in full_rows or c in full_cols}
+
     def try_place(self, slot, row, col):
         action = Action(slot, row, col)
         if action not in self.legal:
             return False
         piece = self.obs.pieces[slot]
+        shape = SHAPES[piece]
         color = self.slot_color(slot)
-        for pt in blocks(SHAPES[piece], row, col):
+        before_board = self.obs.board
+        placed_pts = set(blocks(shape, row, col))
+        for pt in placed_pts:
             self.colors[pt] = color
         result = self.env.step(action)
         self.obs = result.observation
+        cleared = {
+            (r, c) for r in range(8) for c in range(8)
+            if not self.obs.board[r][c] and (before_board[r][c] or (r, c) in placed_pts)
+        }
+        if cleared:
+            self.clear_flash_cells = cleared
+            self.clear_flash_ms = 260
         self.colors = {pt: c for pt, c in self.colors.items() if self.obs.board[pt[0]][pt[1]]}
         if -1 not in self.obs.pieces:
             self.tray_number += 1
         self.moves += 1
         self.last_reward = result.reward
+        self.best_score = max(self.best_score, self.obs.score)
         self.terminated = result.terminated
         self.legal = set(self.env.legal_actions())
         self.selected_slot = self._first_available_slot()
+        # Floating score popup centered over placement
+        cx = self.ORIGIN[0] + int((col + len(shape[0]) / 2.0) * self.PITCH)
+        cy = self.ORIGIN[1] + int((row + len(shape) / 2.0) * self.PITCH)
+        self.popup_text = f'COMBO x{self.obs.combo}  +{result.reward}' if (cleared and self.obs.combo > 1) else f'+{result.reward}'
+        self.popup_pos = (cx, cy)
+        self.popup_ms = 750
         return True
 
     def handle(self, event):
@@ -297,7 +336,34 @@ class HumanPlayView:
                 slot = event.key - pygame.K_1
                 if self.obs.pieces[slot] != -1:
                     self.selected_slot = slot
+                    self.dragging_slot = None
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if not self.terminated:
+                for slot, rect in enumerate(self.tray_rects):
+                    if rect.collidepoint(event.pos) and self.obs.pieces[slot] != -1:
+                        self.selected_slot = slot
+                        self.dragging_slot = slot
+                        self.drag_origin = event.pos
+                        self.drag_pos = event.pos
+                        self.drag_moved = False
+                        return True
+        elif event.type == pygame.MOUSEMOTION and self.dragging_slot is not None:
+            self.drag_pos = event.pos
+            if self.drag_origin is not None:
+                if abs(event.pos[0] - self.drag_origin[0]) > 6 or abs(event.pos[1] - self.drag_origin[1]) > 6:
+                    self.drag_moved = True
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+            if self.dragging_slot is not None:
+                slot = self.dragging_slot
+                was_drag = self.drag_moved
+                self.dragging_slot = None
+                self.drag_origin = None
+                self.drag_moved = False
+                if was_drag:
+                    anchor = self.hover_anchor(event.pos, slot)
+                    if anchor is not None:
+                        self.try_place(slot, anchor[0], anchor[1])
+                return True
             for key, rect in self.buttons.items():
                 if rect.collidepoint(event.pos):
                     if key == 'restart':
@@ -317,59 +383,136 @@ class HumanPlayView:
         return True
 
     def tick(self, elapsed):
-        pass
+        if self.clear_flash_ms > 0:
+            self.clear_flash_ms = max(0, self.clear_flash_ms - elapsed)
+            if self.clear_flash_ms == 0:
+                self.clear_flash_cells.clear()
+        if self.popup_ms > 0:
+            self.popup_ms = max(0, self.popup_ms - elapsed)
 
     def draw(self, screen, fonts):
         screen.fill(BG)
-        draw_text(screen, fonts['title'], 'Block Blast / Human Play', 46, 26)
-        draw_text(screen, fonts['small'], 'CLICK A TRAY PIECE (OR 1–3), THEN CLICK THE BOARD TO PLACE', 48, 74, MUTED)
-        pygame.draw.rect(screen, BOARD, (38, 106, 400, 400), border_radius=12)
         mouse = pygame.mouse.get_pos()
-        anchor = self.hover_anchor(mouse)
-        preview, preview_legal = set(), False
-        if anchor is not None and self.selected_slot is not None:
-            piece = self.obs.pieces[self.selected_slot]
+
+        # Top bar (matches centered Arcade-v2 header)
+        draw_text(screen, fonts['title'], 'Block Blast', 188, 18)
+        draw_text(screen, fonts['small'], 'Classic puzzle · Human Play', 190, 58, MUTED)
+        for key, label in (('restart', 'New game'), ('next', 'Next seed'), ('menu', 'Menu [Esc]')):
+            rect = self.buttons[key]
+            draw_button(screen, fonts['small'], rect, label, hover=rect.collidepoint(mouse))
+
+        # Centered elevated arcade card
+        pygame.draw.rect(screen, PANEL, self.CARD_RECT, border_radius=18)
+        pygame.draw.rect(screen, BORDER, self.CARD_RECT, 1, border_radius=18)
+
+        # Score / Combo / Best strip above board
+        draw_text(screen, fonts['small'], 'Score', 344, 107, MUTED)
+        draw_text(screen, fonts['section'], f'{self.obs.score:,}', 394, 102, INK)
+        if self.obs.combo > 0:
+            draw_text(screen, fonts['small'], f'COMBO x{self.obs.combo}  ({self.obs.combo_expires}/3)',
+                      528, 107, GOLD, center=True)
+        else:
+            draw_text(screen, fonts['small'], f'Seed {self.seed}', 528, 107, MUTED, center=True)
+        draw_text(screen, fonts['section'], f'{self.best_score:,}', 712, 102, GOLD, right=True)
+        best_w = fonts['section'].size(f'{self.best_score:,}')[0]
+        draw_text(screen, fonts['small'], 'Best', 704 - best_w, 107, MUTED, right=True)
+
+        # 8x8 board well
+        board_well = pygame.Rect(self.ORIGIN[0] - 8, self.ORIGIN[1] - 8, 8 * self.PITCH + 14, 8 * self.PITCH + 14)
+        pygame.draw.rect(screen, BOARD, board_well, border_radius=12)
+        pygame.draw.rect(screen, '#22385c', board_well, 2, border_radius=12)
+
+        active_slot = self.dragging_slot if self.dragging_slot is not None else self.selected_slot
+        active_pos = self.drag_pos if self.dragging_slot is not None else mouse
+        anchor = self.hover_anchor(active_pos, active_slot)
+        preview, preview_legal, clear_preview = set(), False, set()
+        if anchor is not None and active_slot is not None:
+            piece = self.obs.pieces[active_slot]
             preview = set(blocks(SHAPES[piece], anchor[0], anchor[1]))
-            preview_legal = Action(self.selected_slot, anchor[0], anchor[1]) in self.legal
+            preview_legal = Action(active_slot, anchor[0], anchor[1]) in self.legal
+            if preview_legal:
+                clear_preview = self._preview_clears(active_slot, anchor)
+
         for r in range(8):
             for c in range(8):
                 rect = pygame.Rect(self.ORIGIN[0] + c * self.PITCH, self.ORIGIN[1] + r * self.PITCH,
-                                   self.PITCH - 3, self.PITCH - 3)
+                                   self.PITCH - 2, self.PITCH - 2)
                 if self.obs.board[r][c]:
                     draw_tile(screen, rect, self.colors.get((r, c), PALETTE[0]))
                 else:
                     pygame.draw.rect(screen, CELL, rect, border_radius=5)
+
+                if (r, c) in self.clear_flash_cells and self.clear_flash_ms > 0:
+                    alpha = min(230, int(230 * (self.clear_flash_ms / 260)))
+                    flash = pygame.Surface(rect.size, pygame.SRCALPHA)
+                    flash.fill((255, 224, 130, alpha))
+                    screen.blit(flash, rect.topleft)
+
+                if (r, c) in clear_preview:
+                    pygame.draw.rect(screen, GOLD, rect.inflate(-1, -1), 2, border_radius=5)
+
                 if (r, c) in preview:
-                    outline = MINT if preview_legal else ROSE
-                    pygame.draw.rect(screen, outline, rect.inflate(-3, -3), 3, border_radius=5)
+                    if preview_legal:
+                        # Soft colored translucent fill + crisp white snap outline (Arcade-v2 style)
+                        tint = pygame.Color(self.slot_color(active_slot))
+                        ghost = pygame.Surface(rect.size, pygame.SRCALPHA)
+                        ghost.fill((tint.r, tint.g, tint.b, 125))
+                        screen.blit(ghost, rect.topleft)
+                        pygame.draw.rect(screen, '#ffffff', rect.inflate(-1, -1), 2, border_radius=5)
+                    else:
+                        pygame.draw.rect(screen, ROSE, rect.inflate(-2, -2), 2, border_radius=5)
+
+        # 3 tray cards centered directly below the board
         for slot, rect in enumerate(self.tray_rects):
             piece = self.obs.pieces[slot]
             selected = slot == self.selected_slot and piece != -1
-            pygame.draw.rect(screen, '#1d375c' if selected else PANEL, rect, border_radius=10)
-            if selected:
-                pygame.draw.rect(screen, MINT, rect, 2, border_radius=10)
-            if piece == -1:
+            lifted = slot == self.dragging_slot and self.drag_moved
+            pygame.draw.rect(screen, '#1c3558' if selected else '#12243e', rect, border_radius=12)
+            pygame.draw.rect(screen, MINT if selected else '#273f64', rect, 2 if selected else 1, border_radius=12)
+            if piece == -1 or lifted:
                 continue
             shape = SHAPES[piece]
-            sz = 12
+            max_dim = max(len(shape), len(shape[0]))
+            sz = 18 if max_dim <= 3 else (15 if max_dim == 4 else 13)
             left = rect.centerx - (len(shape[0]) * sz) // 2
             top = rect.centery - (len(shape) * sz) // 2
             for r, c in blocks(shape):
                 draw_tile(screen, pygame.Rect(left + c * sz, top + r * sz, sz - 1, sz - 1), self.slot_color(slot))
-        # Sidebar
-        pygame.draw.rect(screen, PANEL, (478, 106, 540, 456), border_radius=16)
-        status = 'GAME OVER' if self.terminated else 'YOUR TURN'
-        draw_text(screen, fonts['small'], status, 508, 130, ROSE if self.terminated else MINT)
-        draw_text(screen, fonts['small'], 'SCORE', 508, 166, MUTED)
-        draw_text(screen, fonts['score'], f'{self.obs.score:,}', 504, 186, GOLD)
-        draw_text(screen, fonts['body'], f'Moves: {self.moves}   |   Combo: {self.obs.combo} (timer {self.obs.combo_expires}/3)', 508, 266)
-        draw_text(screen, fonts['body'],
-                  f'Last move: +{self.last_reward} pts' if self.moves else 'Select a piece and click the board.',
-                  508, 302, MUTED)
-        draw_text(screen, fonts['small'], f'Seed {self.seed}   ·   {len(self.legal)} legal placements', 508, 344, MUTED)
-        for key, label in (('restart', 'Restart  [R]'), ('next', 'New Seed  [N]'), ('menu', 'Back to Menu  [Esc]')):
-            rect = self.buttons[key]
-            draw_button(screen, fonts['body'], rect, label, hover=rect.collidepoint(mouse))
+
+        # Status footer inside card
+        if self.terminated:
+            hint, hint_col = f'GAME OVER · Final score {self.obs.score:,} — Press R for a new game', ROSE
+        elif self.dragging_slot is not None and self.drag_moved:
+            hint = 'Release to place!' if preview_legal else 'Move over an open spot on the board.'
+            hint_col = MINT if preview_legal else MUTED
+        elif self.selected_slot is not None:
+            hint = f'Piece {self.selected_slot + 1} selected. Drag onto the board or click a square.'
+            hint_col = MUTED
+        else:
+            hint, hint_col = 'Drag a piece onto the board to play.', MUTED
+        draw_text(screen, fonts['small'], hint, 528, 628, hint_col, center=True)
+
+        # Floating score popup
+        if self.popup_ms > 0 and self.popup_text:
+            rise = int((1.0 - self.popup_ms / 750.0) * 34)
+            draw_text(screen, fonts['section'], self.popup_text,
+                      self.popup_pos[0], self.popup_pos[1] - rise, GOLD, center=True)
+
+        # Full-size floating dragged piece following cursor smoothly
+        if self.dragging_slot is not None and self.drag_moved:
+            piece = self.obs.pieces[self.dragging_slot]
+            if piece != -1:
+                shape = SHAPES[piece]
+                sz = self.PITCH - 4
+                left = self.drag_pos[0] - (len(shape[0]) * sz) // 2
+                top = self.drag_pos[1] - (len(shape) * sz) // 2
+                color = self.slot_color(self.dragging_slot)
+                for r, c in blocks(shape):
+                    tile_rect = pygame.Rect(int(left + c * sz), int(top + r * sz), sz - 2, sz - 2)
+                    shadow = pygame.Surface(tile_rect.size, pygame.SRCALPHA)
+                    shadow.fill((0, 0, 0, 90))
+                    screen.blit(shadow, (tile_rect.x + 4, tile_rect.y + 6))
+                    draw_tile(screen, tile_rect, color)
 
 
 class TrainSetupView:
