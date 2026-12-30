@@ -48,7 +48,7 @@ class SolverAlgorithmTests(unittest.TestCase):
 class SolverGuiTests(unittest.TestCase):
     def test_solver_view_edit_solve_next_turn_and_cooked(self):
         import pygame
-        from blockblast_rl.dashboard import DashboardApp, SIZE, SolverView
+        from blockblast_rl.dashboard import DashboardApp, SIZE, SolverView, draw_text
 
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
             models = Path(temp)
@@ -73,13 +73,22 @@ class SolverGuiTests(unittest.TestCase):
                     self.assertEqual(view.mode, 'result')
                     self.assertTrue(view.result.solvable)
                     self.assertEqual(view.result.total_lines, 1)
-                    app.draw()
+                    with patch('blockblast_rl.dashboard.draw_text', wraps=draw_text) as draw:
+                        app.draw()
+                    self.assertIn('Agent: pretrained  (TD · v1)', [call.args[2] for call in draw.call_args_list])
                     # Next turn carries final cleared board into editor and clears figures
                     app.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
                     self.assertEqual(view.mode, 'edit')
                     self.assertEqual(sum(sum(r) for r in view.board), 1)
                     self.assertEqual(view.board[7][7], 1)
                     self.assertEqual(sum(sum(r) for r in view.figures[0]), 0)
+                    view.model_index = len(view.models)
+                    view.figures[0][0][0] = 1
+                    view.run_solve()
+                    self.assertEqual(view.result_model_label, 'Built-in safety heuristic')
+                    with patch('blockblast_rl.dashboard.draw_text', wraps=draw_text) as draw:
+                        app.draw()
+                    self.assertIn('Built-in safety heuristic', [call.args[2] for call in draw.call_args_list])
                     # Unsolvable ("You are cooked!") draws cleanly
                     view.board = [[1] * 8 for _ in range(8)]
                     view.figures[0][0][0] = 1

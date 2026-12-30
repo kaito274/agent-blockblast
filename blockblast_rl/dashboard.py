@@ -1761,6 +1761,7 @@ class SolverView:
         self.error = ''
         policy = self.selected_policy()
         self.result = solve_board(self.board, shapes, policy=policy)
+        self.result_model_label = self.selected_model_label()
         self.mode = 'result'
         if not keep_mirror:
             self.mirror_window = None
@@ -1977,6 +1978,16 @@ class SolverView:
         mouse = pygame.mouse.get_pos()
         res = self.result
         draw_text(screen, fonts['title'], 'Placement Steps', 36, 20)
+        font = fonts['small']
+        label = self.result_model_label
+        if label != 'Built-in safety heuristic':
+            label = f'Agent: {label}'
+        right = SIZE[0] - 36
+        full_label = label
+        while font.size(label)[0] > right - 330:
+            full_label = full_label[:-1]
+            label = full_label + '...'
+        draw_text(screen, font, label, right - font.size(label)[0], 32, MUTED)
         safety_color = MINT if res.fit_count >= 36 else GOLD if res.fit_count >= 24 else ROSE
         summary = (f'+{res.total_reward} pts  ·  {res.total_lines} cleared line(s)  ·  '
                    f'Next-round safety: {res.fit_count}/{res.total_standard} pieces fit ({res.critical_fit}/5 big)  ·  '
