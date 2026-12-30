@@ -158,6 +158,56 @@ class MirrorVisionTests(unittest.TestCase):
         self.assertEqual(v3.kind, 'vision_mismatch')
         self.assertEqual(v3.extra_cells, ((2, 5),))
 
+    def test_parse_mirror_surface_handles_85_percent_full_board(self):
+        import pygame
+
+        w, h = 708, 1562
+        surf = pygame.Surface((w, h))
+        bg = (48, 48, 54)
+        empty = (24, 24, 30)
+        tile = (210, 80, 75)
+        surf.fill(bg)
+        x0, y0, size = 52, 421, 604
+        cw = size / 8.0
+        pygame.draw.rect(surf, empty, (x0, y0, size, size))
+        empty_cells = {(0, 0), (0, 1), (1, 0), (4, 4), (4, 5), (5, 4), (7, 6), (7, 7), (2, 7)}
+        for r in range(8):
+            for c in range(8):
+                if (r, c) not in empty_cells:
+                    pygame.draw.rect(surf, tile, (int(x0 + c * cw) + 3, int(y0 + r * cw) + 3, int(cw) - 6, int(cw) - 6))
+        win = MirrorWindow(1, 0.0, 214.0, 354.0, 781.0)
+        parsed = parse_mirror_surface(surf, win)
+        for r in range(8):
+            for c in range(8):
+                self.assertEqual(parsed.board[r][c], 0 if (r, c) in empty_cells else 1)
+
+    def test_parse_mirror_surface_detects_same_color_red_3x3_via_bevel_contrast(self):
+        import pygame
+
+        w, h = 708, 1562
+        surf = pygame.Surface((w, h))
+        bg = (168, 52, 34)           # Deep red theme background
+        empty = (92, 42, 30)         # Dark reddish-brown board well
+        red_body = (182, 54, 36)     # Almost identical hue/brightness to bg!
+        red_hi = (232, 118, 92)      # Top/left 3D bevel highlight
+        red_lo = (112, 24, 16)       # Bottom/right 3D bevel shadow
+        surf.fill(bg)
+        pygame.draw.rect(surf, empty, (52, 421, 604, 604))
+
+        # Draw a red-on-red 3x3 square in Slot 2 (middle) with realistic 3D bevels
+        mini = 33
+        ox, oy = 305, 1148
+        for r in range(3):
+            for c in range(3):
+                tx, ty = ox + c * mini, oy + r * mini
+                pygame.draw.rect(surf, red_body, (tx, ty, mini - 1, mini - 1))
+                pygame.draw.rect(surf, red_hi, (tx, ty, mini - 1, 5))
+                pygame.draw.rect(surf, red_lo, (tx, ty + mini - 6, mini - 1, 5))
+
+        win = MirrorWindow(1, 0.0, 214.0, 354.0, 781.0)
+        parsed = parse_mirror_surface(surf, win)
+        self.assertEqual(parsed.shapes[1], ((1, 1, 1), (1, 1, 1), (1, 1, 1)))
+
 
 if __name__ == '__main__':
     unittest.main()

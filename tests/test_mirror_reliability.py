@@ -26,3 +26,43 @@ class MirrorReliabilityTests(unittest.TestCase):
                 self.assertEqual(result.board_rect_px, (36 + dx, 345, 639 + dx, 948))
                 self.assertEqual(result.board, tuple(tuple(map(int, row)) for row in rows))
                 self.assertEqual(result.shapes, (((1, 1, 1, 1, 1),), None, None))
+
+    def test_tray_theme_change_does_not_create_phantom_pieces(self):
+        import pygame
+
+        surf = pygame.Surface((708, 1562))
+        surf.fill((48, 48, 54))
+        pygame.draw.rect(surf, (24, 24, 30), (52, 421, 604, 604))
+        pygame.draw.rect(surf, (110, 105, 125), (0, 1110, 708, 250))
+        pygame.draw.rect(surf, (240, 170, 80), (320, 1150, 66, 33))
+        result = mirror.parse_mirror_surface(surf, mirror.MirrorWindow(1, 0, 0, 354, 781))
+        self.assertEqual(result.shapes, (None, ((1, 1),), None))
+        self.assertEqual(result.board, ((0,) * 8,) * 8)
+
+    def test_textured_empty_cells_do_not_invert_checkerboard(self):
+        import pygame
+
+        surf = pygame.Surface((708, 1562))
+        surf.fill((48, 48, 54))
+        pygame.draw.rect(surf, (24, 24, 30), (52, 421, 604, 604))
+        expected = tuple(tuple((r + c) % 2 for c in range(8)) for r in range(8))
+        for r, row in enumerate(expected):
+            for c, occupied in enumerate(row):
+                x, y = int(52 + c * 75.5), int(421 + r * 75.5)
+                if occupied:
+                    pygame.draw.rect(surf, (95, 95, 105), (x + 3, y + 3, 69, 69))
+                else:
+                    pygame.draw.rect(surf, (72, 72, 82), (x + 3, y + 3, 69, 13))
+        result = mirror.parse_mirror_surface(surf, mirror.MirrorWindow(1, 0, 0, 354, 781))
+        self.assertEqual(result.board, expected)
+
+    def test_low_tray_piece_is_not_truncated(self):
+        import pygame
+
+        surf = pygame.Surface((708, 1562))
+        surf.fill((48, 48, 54))
+        pygame.draw.rect(surf, (24, 24, 30), (52, 421, 604, 604))
+        pygame.draw.rect(surf, (240, 170, 80), (337, 1206, 33, 99))
+        pygame.draw.rect(surf, (230, 230, 230), (100, 1340, 508, 70))  # Ad below tray.
+        result = mirror.parse_mirror_surface(surf, mirror.MirrorWindow(1, 0, 0, 354, 781))
+        self.assertEqual(result.shapes, (None, ((1,), (1,), (1,)), None))

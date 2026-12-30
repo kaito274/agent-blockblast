@@ -271,58 +271,90 @@ def parse_mirror_surface(surf, window):
     scale_x = w / window.width
     scale_y = h / window.height
     bg = _sample_bg(surf)
-    bg_lum = sum(bg)
     x0, y0, x1, y1 = detect_board_rect(surf, bg)
     cw = (x1 - x0 + 1) / 8.0
     ch = (y1 - y0 + 1) / 8.0
 
-    # Sample a 3x3 interior patch per cell so textured tiles (e.g. waffles with dark center dots)
-    # are never misread as empty.
-    def cell_patch(cx0, cy0, w_step, h_step):
+    # Sample the bevel ring as well as the interior for 3D tiles.
+    def cell_patch(cx0, cy0, w_step, h_step, offsets=(0.16, 0.50, 0.84)):
         return [
             surf.get_at((int(cx0 + fx * w_step), int(cy0 + fy * h_step)))[:3]
-            for fy in (0.28, 0.50, 0.72)
-            for fx in (0.28, 0.50, 0.72)
+            for fy in offsets
+            for fx in offsets
         ]
 
     patches = []
     for r in range(8):
         for c in range(8):
-            pts = cell_patch(x0 + c * cw, y0 + r * ch, cw, ch)
-            # Median RGB of the 9 interior samples represents the cell's dominant color.
-            med = tuple(sorted(p[i] for p in pts)[4] for i in range(3))
-            patches.append((r, c, pts, med))
-    sorted_by_lum = sorted(patches, key=lambda item: sum(item[3]))
-    empty_sample = [item[3] for item in sorted_by_lum[:max(8, len(sorted_by_lum) // 3)]]
-    empty_rgb = tuple(sorted(c[i] for c in empty_sample)[len(empty_sample) // 2] for i in range(3))
+            cx, cy = x0 + c * cw, y0 + r * ch
+            pts = cell_patch(cx, cy, cw, ch)
+            interior = cell_patch(cx, cy, cw, ch, (0.28, 0.50, 0.72))
+            patches.append((r, c, pts, sorted(map(sum, interior))[4]))
+    # Rank by interior brightness, rather than by flatness: empty wells can have textured rims.
+    # Keep the sample small so empty wells still form a majority on an 85%-full board.
+    darkest = sorted(patches, key=lambda item: item[3])[:16]
+    empty_patch = [tuple(sorted(rgb[i] for rgb in samples)[len(darkest) // 2] for i in range(3))
+                   for samples in zip(*(item[2] for item in darkest))]
 
     board = [[0] * 8 for _ in range(8)]
     for r, c, pts, _ in patches:
-        # Occupied if at least 4 of the 9 interior points differ clearly from empty_rgb.
+        lums = list(map(sum, pts))
+        spread = max(lums) - min(lums)
+        # Compare corresponding points so repeating texture is not mistaken for a tile bevel.
         hits = sum(
-            1 for rgb in pts
-            if _color_dist(rgb, empty_rgb) > 65 or sum(rgb) - sum(empty_rgb) > 55
+            1 for rgb, empty_rgb in zip(pts, empty_patch)
+            if _color_dist(rgb, empty_rgb) > 55 or sum(rgb) - sum(empty_rgb) > 48
         )
-        if hits >= 4:
+        if hits >= 4 or (spread > 65 and hits >= 2):
             board[r][c] = 1
 
-    # Parse 3 tray slots below the board.
-    ty0 = min(h - 1, y1 + int(ch * 0.6))
+    # Parse 3 tray slots strictly inside the board's horizontal span (x0..x1) and above the ad banner,
+    # so the iPhone's outer bezel and bottom ad banner never leak into the tray bounding box.
+    bw = x1 - x0 + 1
+    ty0 = min(h - 1, y1 + int(ch * 0.65))
+    # The tray's lower edge is window-relative, not tied to the board cell size.
     ty1 = min(h - 1, int(h * 0.85))
     mini_cell = cw * 0.437  # Official Block Blast tray mini-tile is ~43.7% of board cell size.
+
+    # Read the background beside the tray at the same height as each sample.
+    # A theme or gradient can make the tray brighter than the header background.
+    margin_x = (max(0, x0 - 8), max(0, x0 - 3), min(w - 1, x1 + 3), min(w - 1, x1 + 8))
+    tray_background = {}
+    for y in range(ty0, ty1):
+        samples = [surf.get_at((x, y))[:3] for x in margin_x]
+        tray_background[y] = min(samples, key=lambda rgb: sum(_color_dist(rgb, other) for other in samples))
+
+    def is_tray_color(rgb, local_bg):
+        lum = sum(rgb)
+        local_lum = sum(local_bg)
+        return lum > local_lum + 36 or (_color_dist(rgb, local_bg) > 52 and lum > local_lum - 18)
+
+    def is_tray_bevel(x, y):
+        rgb = surf.get_at((x, y))[:3]
+        local_bg = tray_background[y]
+        if is_tray_color(rgb, local_bg):
+            return True
+        if x + 2 < x1 and y + 2 < ty1:
+            rx = surf.get_at((x + 2, y))[:3]
+            ry = surf.get_at((x, y + 2))[:3]
+            if _color_dist(rgb, rx) + _color_dist(rgb, ry) > 48 and _color_dist(rgb, local_bg) > 25:
+                return True
+        return False
+
     shapes = []
     slot_centers = []
-    slot_x_ranges = ((0.02, 0.37), (0.37, 0.63), (0.63, 0.98))
-    for slot, (fx0, fx1) in enumerate(slot_x_ranges):
-        sx0 = int(w * fx0)
-        sx1 = int(w * fx1)
-        pts = []
-        for y in range(ty0, ty1, 2):
-            for x in range(sx0, sx1, 2):
-                rgb = surf.get_at((x, y))[:3]
-                # Bright piece pixels stand out strongly above the flat background (ignoring dark drop shadows).
-                if sum(rgb) > bg_lum + 55 or (_color_dist(rgb, bg) > 90 and sum(rgb) > bg_lum - 10):
-                    pts.append((x, y))
+    slot_x_ranges = (
+        (x0, x0 + int(bw * 0.34)),
+        (x0 + int(bw * 0.34), x0 + int(bw * 0.66)),
+        (x0 + int(bw * 0.66), x1),
+    )
+    for sx0, sx1 in slot_x_ranges:
+        pts = [
+            (x, y)
+            for y in range(ty0, ty1, 2)
+            for x in range(sx0, sx1, 2)
+            if is_tray_bevel(x, y)
+        ]
         if len(pts) < 25:
             shapes.append(None)
             slot_centers.append(None)
@@ -337,18 +369,26 @@ def parse_mirror_surface(surf, window):
         for r in range(rows):
             row_bits = []
             for c in range(cols):
-                pts = cell_patch(px0 + c * step_x, py0 + r * step_y, step_x, step_y)
-                hits = sum(
-                    1 for rgb in pts
-                    if sum(rgb) > bg_lum + 50 or (_color_dist(rgb, bg) > 80 and sum(rgb) > bg_lum - 15)
-                )
-                row_bits.append(1 if hits >= 3 else 0)
+                c_pts = cell_patch(px0 + c * step_x, py0 + r * step_y, step_x, step_y)
+                c_lums = [sum(p) for p in c_pts]
+                c_spread = max(c_lums) - min(c_lums)
+                backgrounds = [tray_background[int(py0 + (r + frac) * step_y)]
+                               for frac in (0.16, 0.50, 0.84) for _ in range(3)]
+                hits = sum(is_tray_color(rgb, local) for rgb, local in zip(c_pts, backgrounds))
+                contrast = any(_color_dist(rgb, local) > 25 for rgb, local in zip(c_pts, backgrounds))
+                filled = int(hits >= 3 or (c_spread > 48 and contrast))
+                row_bits.append(filled)
             grid.append(tuple(row_bits))
-        if not any(any(row) for row in grid):
+        # Crop any empty border rows/columns so shapes are always tight.
+        coords = [(r, c) for r, row in enumerate(grid) for c, v in enumerate(row) if v]
+        if not coords:
             shapes.append(None)
             slot_centers.append(None)
         else:
-            shapes.append(tuple(grid))
+            r0, r1 = min(r for r, _ in coords), max(r for r, _ in coords)
+            c0, c1 = min(c for _, c in coords), max(c for _, c in coords)
+            cropped = tuple(tuple(grid[r][c] for c in range(c0, c1 + 1)) for r in range(r0, r1 + 1))
+            shapes.append(cropped)
             center_x = window.x + ((px0 + px1) / 2.0) / scale_x
             center_y = window.y + ((py0 + py1) / 2.0) / scale_y
             slot_centers.append((center_x, center_y))
