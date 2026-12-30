@@ -1,0 +1,7 @@
+# When iPhone Mirroring misses a move
+
+The solver uses a fresh capture before each automated drag. Two consecutive frames must agree on the board cells, tray shapes, and board position. If the board or piece no longer matches the planned move, the old plan is not executed. The tray parser samples the background beside each scanline so a change in theme or a vertical gradient is less likely to appear as a piece.
+
+After a drop, the expected board is checked against the capture, along with the source slot being consumed or the tray refilling. A clean shifted placement can update calibration and trigger a new solve. An `UNCERTAIN` result means the vision read did not confirm the drop, not that the app versions differ. Auto Mirror stays on and recaptures without dragging. It resumes with a new plan once the capture is stable and the solver finds a playable tray; it does not adjust drag calibration based on an uncertain image. Two matching captures can still be wrong if an overlay stays on screen or a theme consistently fools the parser.
+
+Auto Mirror keeps checking if the tray is empty, unreadable, or unsolvable. It does not dismiss overlays or start another game for you. If macOS denies Accessibility permission, Auto Mirror stops and shows the permission error. Press **Esc** to stop, or move the mouse during a drag to take over. For a repeatable capture issue, save the full mirrored window before and after the affected move; the surrounding board and tray margins are useful for diagnosing color changes.

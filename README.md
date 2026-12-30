@@ -31,6 +31,8 @@ Pick **Human Play** to jump straight into a game, **Use Existing Model → `pret
 | **Train Model** | Create, resume, or fork an agent with **TD** or **SARSA**, tune normal & advanced hyperparameters, and watch the board, weights, and episode scores update live. |
 | **Board Solver & iPhone Mirror** | Paint any 8×8 board and 3 pieces—or click **Capture iPhone** to read them live from macOS iPhone Mirroring. Follow step-by-step placements yourself (**Live Watch**), step one move at a time (**Run Step**), or turn on **Auto Mirror**. |
 
+If Auto Mirror pauses or reads the board incorrectly, see [iPhone Mirroring troubleshooting](docs/mirror-troubleshooting.md).
+
 ### Live iPhone Mirroring
 
 [![RL Studio reading the iPhone Mirroring board and auto-playing step by step](docs/media/mirror-demo.gif)](docs/media/mirror-demo.mp4)
