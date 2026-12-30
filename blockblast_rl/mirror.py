@@ -14,6 +14,7 @@ import argparse
 import ctypes
 import ctypes.util
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,7 @@ from pathlib import Path
 from .policy import LinearPolicy
 from .solver import solve_board
 
-CALIBRATION_PATH = Path(__file__).resolve().parents[1] / 'mirror_calibration.json'
+CALIBRATION_PATH = Path.home() / '.blockblast_rl_mirror.json'
 MODELS_DIR = Path(__file__).resolve().parents[1] / 'models'
 
 # CoreGraphics constants
@@ -455,12 +456,15 @@ def check_user_abort(expected_pos=None, takeover_px=45.0):
 
 
 def _drag_step_to(cg, cur_x, cur_y, target_x, target_y, steps=20, duration=0.25):
+    distance = math.hypot(target_x - cur_x, target_y - cur_y)
+    steps = max(1, steps, math.ceil(1.5 * distance / 12.0))
+    duration = max(duration, distance / 400.0)
     step_delay = duration / max(1, steps)
     px, py = cur_x, cur_y
     for i in range(1, steps + 1):
         check_user_abort(expected_pos=(px, py))
         t = i / steps
-        eased = 1.0 - (1.0 - t) ** 3
+        eased = t * t * (3.0 - 2.0 * t)
         nx = cur_x + (target_x - cur_x) * eased
         ny = cur_y + (target_y - cur_y) * eased
         _post_mouse(cg, kCGEventLeftMouseDragged, nx, ny, dx=nx - px, dy=ny - py)
@@ -483,8 +487,8 @@ def _find_floating_piece_center(before_surf, mid_surf, board_rect_px, window, sc
         for x in range(x0 + 2, x1 - 2, 3):
             c1 = mid_surf.get_at((x, y))[:3]
             c0 = before_surf.get_at((x, y))[:3]
-            # High threshold (>115) isolates bright floating tiles and ignores faint snap shadows.
-            if sum(c1) - sum(c0) > 115:
+            # Isolate bright or richly colored floating tiles while ignoring faint snap shadows.
+            if sum(c1) - sum(c0) > 110 or _color_dist(c1, c0) > 135:
                 pts.append((x, y))
     if len(pts) < 12:
         return None
@@ -506,6 +510,34 @@ class DragCalibration:
     gain_x: float = DEFAULT_GAIN_X
     gain_y: float = DEFAULT_GAIN_Y
     lift_y: float = DEFAULT_LIFT_Y
+    bias_x: float = 0.0
+
+    def save(self, path=CALIBRATION_PATH):
+        try:
+            Path(path).write_text(json.dumps({
+                'gain_x': round(self.gain_x, 4),
+                'gain_y': round(self.gain_y, 4),
+                'lift_y': round(self.lift_y, 2),
+                'bias_x': round(self.bias_x, 2),
+            }, indent=2) + '\n', encoding='utf-8')
+        except OSError:
+            pass
+
+    @classmethod
+    def load(cls, path=CALIBRATION_PATH):
+        try:
+            data = json.loads(Path(path).read_text(encoding='utf-8'))
+            if not isinstance(data, dict):
+                return cls()
+            gx = float(data.get('gain_x', DEFAULT_GAIN_X))
+            gy = float(data.get('gain_y', DEFAULT_GAIN_Y))
+            ly = float(data.get('lift_y', DEFAULT_LIFT_Y))
+            bx = float(data.get('bias_x', 0.0))
+            if 1.0 <= gx <= 1.55 and 1.05 <= gy <= 1.85 and -165.0 <= ly <= -45.0 and -24.0 <= bx <= 24.0:
+                return cls(gain_x=gx, gain_y=gy, lift_y=ly, bias_x=bx)
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        return cls()
 
 
 def _clamp_to_window(window, x, y):
@@ -516,16 +548,20 @@ def _clamp_to_window(window, x, y):
 
 
 def _auto_calibrate_drag(window, state, before_surf, slot, cal, tmp_path):
-    """Run a quick non-destructive 2-point mid-drag probe to re-measure gain_x, gain_y, lift_y."""
+    """Probe drag response near the board center, then return the held piece to the tray."""
     cg, _, _ = _load_cg()
     sx, sy = state.slot_centers[slot]
     bx0, by0, bx1, by1 = state.board_rect_px
     mid_x = window.x + ((bx0 + bx1) / 2.0) / state.scale_x
     mid_y = window.y + ((by0 + by1) / 2.0) / state.scale_y
-    # Three safe cursor positions inside the window that keep the floating piece inside the board
-    p1 = _clamp_to_window(window, mid_x - 35.0, mid_y + 95.0)
-    p2 = _clamp_to_window(window, mid_x + 35.0, mid_y + 95.0)
-    p3 = _clamp_to_window(window, mid_x + 35.0, mid_y + 145.0)
+    cell_x = (bx1 - bx0 + 1) / (8 * state.scale_x)
+    cell_y = (by1 - by0 + 1) / (8 * state.scale_y)
+    center_x = sx + (mid_x - sx - cal.bias_x) / cal.gain_x
+    center_y = sy + (mid_y - sy - cal.lift_y) / cal.gain_y
+    span_x, span_y = min(28.0, cell_x), min(28.0, cell_y)
+    p1 = _clamp_to_window(window, center_x - span_x / 2, center_y)
+    p2 = _clamp_to_window(window, center_x + span_x / 2, center_y)
+    p3 = _clamp_to_window(window, center_x + span_x / 2, center_y + span_y)
 
     _post_mouse(cg, kCGEventMouseMoved, sx, sy)
     time.sleep(0.05)
@@ -533,41 +569,53 @@ def _auto_calibrate_drag(window, state, before_surf, slot, cal, tmp_path):
     time.sleep(0.10)
     cx, cy = sx, sy
     observed = []
-    for tx, ty in (p1, p2, p3):
-        cx, cy = _drag_step_to(cg, cx, cy, tx, ty, steps=18, duration=0.20)
-        time.sleep(0.14)
-        mid_surf = capture_window(window, tmp_path)
-        actual = _find_floating_piece_center(
-            before_surf, mid_surf, state.board_rect_px, window, state.scale_x, state.scale_y
-        )
-        observed.append((tx, ty, actual))
-    # Cancel drag safely back below the board
-    cx, cy = _drag_step_to(cg, cx, cy, sx, min(window.y + window.height - 15.0, sy + 40.0), steps=12, duration=0.14)
-    time.sleep(0.05)
-    _post_mouse(cg, kCGEventLeftMouseUp, cx, cy)
+    try:
+        shape = state.shapes[slot]
+        cell_px = cell_x * state.scale_x
+        size = (len(shape[0]) * cell_px, len(shape) * cell_px, cell_px)
+        for tx, ty in (p1, p2, p3):
+            cx, cy = _drag_step_to(cg, cx, cy, tx, ty, steps=18, duration=0.24)
+            time.sleep(0.14)
+            mid_surf = capture_window(window, tmp_path)
+            actual = _find_floating_piece_center(
+                before_surf, mid_surf, state.board_rect_px, window, state.scale_x, state.scale_y,
+                expected_size_px=size,
+            )
+            observed.append((tx, ty, actual if actual and actual[0] != 'glow' else None))
+        # Cancel the probe below the board.
+        cx, cy = _drag_step_to(cg, cx, cy, sx, min(window.y + window.height - 15.0, sy + 40.0), steps=12, duration=0.20)
+        time.sleep(0.05)
+    finally:
+        _post_mouse(cg, kCGEventLeftMouseUp, *mouse_position())
     time.sleep(0.25)
 
     (x1, y1, a1), (x2, y2, a2), (x3, y3, a3) = observed
     if a1 and a2 and abs(x2 - x1) > 20 and abs(a2[0] - a1[0]) > 10:
         gx = (a2[0] - a1[0]) / (x2 - x1)
-        if 0.6 <= gx <= 2.5:
+        if 1.0 <= gx <= 1.55:
             cal.gain_x = gx
     if a2 and a3 and abs(y3 - y2) > 20 and abs(a3[1] - a2[1]) > 10:
         gy = (a3[1] - a2[1]) / (y3 - y2)
-        if 0.6 <= gy <= 2.8:
+        if 1.05 <= gy <= 1.85:
             cal.gain_y = gy
     if a2:
         lift = a2[1] - (sy + cal.gain_y * (y2 - sy))
-        if -260.0 <= lift <= 60.0:
+        if -165.0 <= lift <= -45.0:
             cal.lift_y = lift
-    print(f'  [auto-calibrated] gain_x={cal.gain_x:.3f}, gain_y={cal.gain_y:.3f}, lift_y={cal.lift_y:.1f}', flush=True)
+        bx = a2[0] - (sx + cal.gain_x * (x2 - sx))
+        if -24.0 <= bx <= 24.0:
+            cal.bias_x = bx
+        else:
+            cal.bias_x = 0.0
+    cal.save()
+    print(f'  [auto-calibrated] gain_x={cal.gain_x:.3f}, gain_y={cal.gain_y:.3f}, lift_y={cal.lift_y:.1f}, bias_x={cal.bias_x:.1f}', flush=True)
 
 
 def drag_piece_closed_loop(window, state, before_surf, slot, shape, target_row, target_col,
-                           *, tmp_path, cal=None, max_iters=5, nudge_bias=(0.0, 0.0)):
+                           *, tmp_path, cal=None, max_iters=7, nudge_bias=(0.0, 0.0)):
     """Grab tray slot, drag to target (row, col), visually servo while holding, then drop."""
     if cal is None:
-        cal = DragCalibration()
+        cal = DragCalibration.load()
     cg, _, app = _load_cg()
     if not app.AXIsProcessTrusted():
         raise PermissionError('macOS Accessibility permission is not granted.')
@@ -584,7 +632,7 @@ def drag_piece_closed_loop(window, state, before_surf, slot, shape, target_row, 
     # Initial cursor destination using live calibration.
     init_x, init_y = _clamp_to_window(
         window,
-        sx + (target_cx - sx) / cal.gain_x,
+        sx + (target_cx - sx - cal.bias_x) / cal.gain_x,
         sy + (target_cy - sy - cal.lift_y) / cal.gain_y,
     )
 
@@ -613,26 +661,28 @@ def drag_piece_closed_loop(window, state, before_surf, slot, shape, target_row, 
             if prev_cursor is not None and prev_actual is not None:
                 dcx, dcy = cur_x - prev_cursor[0], cur_y - prev_cursor[1]
                 dax, day = actual[0] - prev_actual[0], actual[1] - prev_actual[1]
-                if abs(dcx) > 12 and abs(dax) > 6 and 0.6 <= dax / dcx <= 2.5:
+                if abs(dcx) > 12 and abs(dax) > 6 and 1.0 <= dax / dcx <= 1.55:
                     cal.gain_x = 0.7 * cal.gain_x + 0.3 * (dax / dcx)
-                if abs(dcy) > 12 and abs(day) > 6 and 0.6 <= day / dcy <= 2.8:
+                if abs(dcy) > 12 and abs(day) > 6 and 1.05 <= day / dcy <= 1.85:
                     cal.gain_y = 0.7 * cal.gain_y + 0.3 * (day / dcy)
             err_x = target_cx - actual[0]
             err_y = target_cy - actual[1]
-            if abs(err_x) < cell_w * 0.14 and abs(err_y) < cell_h * 0.14:
+            # Tighten mid-drag pixel tolerance to ~0.08 cells (~3 px) before releasing.
+            if abs(err_x) < cell_w * 0.08 and abs(err_y) < cell_h * 0.08:
                 break
             prev_cursor, prev_actual = (cur_x, cur_y), actual
-            dx_cmd = max(-110.0, min(110.0, err_x / cal.gain_x))
-            dy_cmd = max(-110.0, min(110.0, err_y / cal.gain_y))
+            dx_cmd, dy_cmd = 0.65 * err_x / cal.gain_x, 0.65 * err_y / cal.gain_y
+            damping = max(1.0, math.hypot(dx_cmd, dy_cmd) / min(14.0, 0.35 * min(cell_w, cell_h)))
+            dx_cmd, dy_cmd = dx_cmd / damping, dy_cmd / damping
             nxt_x, nxt_y = _clamp_to_window(window, cur_x + dx_cmd, cur_y + dy_cmd)
             if abs(nxt_x - cur_x) < 1.0 and abs(nxt_y - cur_y) < 1.0:
                 break
-            cur_x, cur_y = _drag_step_to(cg, cur_x, cur_y, nxt_x, nxt_y, steps=10, duration=0.12)
+            cur_x, cur_y = _drag_step_to(cg, cur_x, cur_y, nxt_x, nxt_y, steps=10, duration=0.18)
 
         check_user_abort(expected_pos=(cur_x, cur_y))
         time.sleep(0.14)
         _post_mouse(cg, kCGEventLeftMouseUp, cur_x, cur_y)
-    except MirrorAborted:
+    except BaseException:
         # Always release the mouse button cleanly so nothing stays stuck held down.
         mx, my = mouse_position()
         _post_mouse(cg, kCGEventLeftMouseUp, mx, my)
@@ -691,7 +741,7 @@ def verify_move_outcome(before_board, expected_after_bits, actual_board, step):
     # Check if the placed piece landed cleanly with a pure (d_row, d_col) shift (no line clears).
     exp_added = _bits_to_coords(step.board_placed & ~step.board_before)
     act_added = _bits_to_coords(actual_bits & ~before_bits)
-    if step.lines_cleared == 0 and len(exp_added) == len(act_added) and exp_added:
+    if step.lines_cleared == 0 and not (before_bits & ~actual_bits) and len(exp_added) == len(act_added) and exp_added:
         dr = act_added[0][0] - exp_added[0][0]
         dc = act_added[0][1] - exp_added[0][1]
         if all((r + dr, c + dc) in act_added for r, c in exp_added):
@@ -708,16 +758,21 @@ def verify_move_outcome(before_board, expected_after_bits, actual_board, step):
 
 def capture_stable_state(window, shot_path, *, max_wait_frames=4, interval=0.25):
     """Capture until two consecutive frames parse identically (waits out combo banners/animations)."""
-    prev_surf = capture_window(window, shot_path)
-    prev_state = parse_mirror_surface(prev_surf, window)
-    for _ in range(max_wait_frames - 1):
-        time.sleep(interval)
-        cur_surf = capture_window(window, shot_path)
-        cur_state = parse_mirror_surface(cur_surf, window)
-        if cur_state.board == prev_state.board and cur_state.shapes == prev_state.shapes:
+    prev_state = None
+    for attempt in range(max_wait_frames):
+        if attempt:
+            time.sleep(interval)
+        try:
+            cur_surf = capture_window(window, shot_path)
+            cur_state = parse_mirror_surface(cur_surf, window)
+        except (RuntimeError, OSError):
+            prev_state = None
+            continue
+        if prev_state and (cur_state.board, cur_state.shapes, cur_state.board_rect_px) == (
+                prev_state.board, prev_state.shapes, prev_state.board_rect_px):
             return cur_surf, cur_state
-        prev_surf, prev_state = cur_surf, cur_state
-    return prev_surf, prev_state
+        prev_state = cur_state
+    raise RuntimeError('Board and tray did not stabilize; wait for the animation or recapture.')
 
 
 def execute_mirror_step(window, state, before_surf, step, cal, shot_path, mid_path,
@@ -727,10 +782,11 @@ def execute_mirror_step(window, state, before_surf, step, cal, shot_path, mid_pa
     Returns (succeeded: bool, new_surf, new_state, status_message: str, verification: MoveVerification | None).
     """
     slot = step.figure_index
-    if state.slot_centers[slot] is None:
-        return True, before_surf, state, f'Slot {slot + 1} already empty', None
+    if (_board_to_bits(state.board) != step.board_before or state.shapes[slot] != step.shape
+            or state.slot_centers[slot] is None):
+        return False, before_surf, state, 'STALE: board or planned tray slot changed before drag', None
 
-    biases = ((0.0, 0.0), (0.0, 0.0), (8.0, 0.0), (-8.0, 0.0), (0.0, 8.0), (0.0, -8.0))[:max_retries + 1]
+    biases = ((0.0, 0.0), (0.0, 0.0), (3.0, 0.0), (-3.0, 0.0), (0.0, 3.0), (0.0, -3.0))[:max_retries + 1]
     for attempt, bias in enumerate(biases, 1):
         try:
             check_user_abort()
@@ -738,6 +794,13 @@ def execute_mirror_step(window, state, before_surf, step, cal, shot_path, mid_pa
                 print('  Drop missed on alive board -> re-focusing & auto-calibrating drag...', flush=True)
                 focus_mirror_window(window)
                 _auto_calibrate_drag(window, state, before_surf, slot, cal, mid_path)
+                try:
+                    fresh_surf, fresh_state = capture_stable_state(window, shot_path)
+                except RuntimeError as exc:
+                    return False, before_surf, state, f'UNCERTAIN: {exc}', None
+                if (fresh_state.board, fresh_state.shapes) != (state.board, state.shapes):
+                    return False, fresh_surf, fresh_state, 'STALE: board or tray changed during calibration', None
+                before_surf, state = fresh_surf, fresh_state
             elif attempt > 2:
                 print(f'  Retry {attempt} with micro-bias {bias}...', flush=True)
             print(f'  Drag slot {slot + 1} -> row {step.row + 1}, col {step.col + 1} '
@@ -747,22 +810,43 @@ def execute_mirror_step(window, state, before_surf, step, cal, shot_path, mid_pa
                 tmp_path=mid_path, cal=cal, max_iters=6 if attempt > 1 else 5, nudge_bias=bias,
             )
         except MirrorAborted as exc:
-            return False, before_surf, state, str(exc), None
-        time.sleep(clear_delay if step.lines_cleared else step_delay)
-        check_surf, check_state = capture_stable_state(window, shot_path, max_wait_frames=3, interval=0.20)
-        if check_state.board != state.board or check_state.shapes[slot] != state.shapes[slot]:
+            return False, before_surf, state, f'ABORTED: {exc}', None
+        # Multi-line clears play a longer celebration banner ("GREAT!" / "UNBELIEVABLE!") over the board.
+        wait = (clear_delay + 0.55) if step.lines_cleared >= 2 else (clear_delay if step.lines_cleared else step_delay)
+        time.sleep(wait)
+        try:
+            check_surf, check_state = capture_stable_state(window, shot_path, max_wait_frames=4, interval=0.22)
+        except RuntimeError as exc:
+            return False, before_surf, state, f'UNCERTAIN: {exc}', None
+        if check_state.board != state.board or check_state.shapes != state.shapes:
             ver = verify_move_outcome(state.board, step.board_after, check_state.board, step)
+            other_slots = tuple(i for i in range(3) if i != slot)
+            consumed = check_state.shapes[slot] is None and all(
+                check_state.shapes[i] == state.shapes[i] for i in other_slots)
+            refilled = all(state.shapes[i] is None for i in other_slots) and all(check_state.shapes)
+            if not (consumed or refilled) or ver.kind not in ('exact', 'shifted'):
+                return False, check_surf, check_state, f'UNCERTAIN: board and tray do not confirm the drop ({ver.kind})', ver
             if ver.kind == 'shifted' and ver.shift is not None:
-                # Auto-adjust lift_y when a pure vertical row shift is detected.
+                # Auto-adjust BOTH vertical lift_y and horizontal bias_x within safe bounds.
                 bx0, by0, bx1, by1 = state.board_rect_px
+                cell_w = ((bx1 - bx0 + 1) / 8.0) / state.scale_x
                 cell_h = ((by1 - by0 + 1) / 8.0) / state.scale_y
-                dr, _ = ver.shift
-                if dr != 0:
-                    cal.lift_y -= dr * cell_h * 0.6
-                    print(f'  [shift-tuned] dr={dr:+d} -> updated lift_y={cal.lift_y:.1f}', flush=True)
+                dr, dc = ver.shift
+                # Increasing the estimated offset moves the next cursor target in the opposite direction.
+                dy = max(-5.0, min(5.0, dr * cell_h * 0.15))
+                dx = max(-5.0, min(5.0, dc * cell_w * 0.15))
+                cal.lift_y = max(-165.0, min(-45.0, cal.lift_y + dy))
+                cal.bias_x = max(-24.0, min(24.0, cal.bias_x + dx))
+                cal.save()
+                print(f'  [shift-tuned] dr={dr:+d}, dc={dc:+d} -> lift_y={cal.lift_y:.1f}, bias_x={cal.bias_x:.1f}', flush=True)
+            elif ver.kind == 'exact':
+                cal.save()
             print(f'  [verify] {ver.summary}', flush=True)
             return True, check_surf, check_state, ver.summary, ver
-    return False, before_surf, state, f'Slot {slot + 1} did not land after {len(biases)} attempts', None
+    # Reset calibration to clean defaults if all attempts missed so bad drift never persists.
+    cal.gain_x, cal.gain_y, cal.lift_y, cal.bias_x = DEFAULT_GAIN_X, DEFAULT_GAIN_Y, DEFAULT_LIFT_Y, 0.0
+    cal.save()
+    return False, before_surf, state, f'Slot {slot + 1} did not land after {len(biases)} attempts (reset calibration)', None
 
 
 def play_mirror(*, agent=None, rounds=1, step_delay=0.55, clear_delay=0.95):
@@ -780,7 +864,7 @@ def play_mirror(*, agent=None, rounds=1, step_delay=0.55, clear_delay=0.95):
     print('Fail-safe: move mouse to top-left corner (x<10, y<10) or press Ctrl+C to stop.\n', flush=True)
 
     focus_mirror_window(window)
-    cal = DragCalibration()
+    cal = DragCalibration.load()
 
     with tempfile.TemporaryDirectory() as tmp:
         shot_path = Path(tmp) / 'board.png'
@@ -793,12 +877,10 @@ def play_mirror(*, agent=None, rounds=1, step_delay=0.55, clear_delay=0.95):
             if mx < 10 and my < 10:
                 print('Fail-safe triggered (cursor at top-left). Stopping.')
                 return
-            surf = capture_window(window, shot_path)
-            state = parse_mirror_surface(surf, window)
+            surf, state = capture_stable_state(window, shot_path, max_wait_frames=3, interval=0.20)
             if not any(state.shapes):
                 time.sleep(1.0)
-                surf = capture_window(window, shot_path)
-                state = parse_mirror_surface(surf, window)
+                surf, state = capture_stable_state(window, shot_path)
             if not any(state.shapes):
                 print(f'Round {round_idx}: No tray pieces detected (game over or ad/transition). Stopping.')
                 return
@@ -822,6 +904,8 @@ def play_mirror(*, agent=None, rounds=1, step_delay=0.55, clear_delay=0.95):
                 )
                 if not ok:
                     print(f'  Step {step_num} failed: {msg}', flush=True)
+                    if msg.startswith(('ABORTED:', 'UNCERTAIN:')):
+                        return
                     break
                 round_progressed = True
                 if ver is not None and not ver.matched:

@@ -6,7 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from blockblast_rl.mirror import (
-    MirrorWindow, MoveVerification, ParsedMirrorState, parse_mirror_surface, verify_move_outcome,
+    DragCalibration, MirrorWindow, MoveVerification, ParsedMirrorState,
+    parse_mirror_surface, verify_move_outcome,
 )
 from blockblast_rl.policy import LinearPolicy
 from blockblast_rl.solver import SolverStep
@@ -86,6 +87,7 @@ class MirrorVisionTests(unittest.TestCase):
                     dummy_surf = pygame.Surface((708, 1562))
                     with (
                         patch('blockblast_rl.dashboard.find_mirror_window', return_value=fake_win),
+                        patch('blockblast_rl.dashboard.capture_stable_state', return_value=(dummy_surf, fake_state)),
                         patch('blockblast_rl.dashboard.capture_window', return_value=dummy_surf),
                         patch('blockblast_rl.dashboard.parse_mirror_surface', return_value=fake_state),
                         patch('blockblast_rl.dashboard.focus_mirror_window'),
@@ -158,6 +160,17 @@ class MirrorVisionTests(unittest.TestCase):
         self.assertEqual(v3.kind, 'vision_mismatch')
         self.assertEqual(v3.extra_cells, ((2, 5),))
 
+    def test_drag_calibration_persists_and_loads_bias_x(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
+            path = Path(temp) / 'cal.json'
+            cal = DragCalibration(gain_x=1.28, gain_y=1.44, lift_y=-92.5, bias_x=6.5)
+            cal.save(path)
+            loaded = DragCalibration.load(path)
+            self.assertAlmostEqual(loaded.gain_x, 1.28)
+            self.assertAlmostEqual(loaded.gain_y, 1.44)
+            self.assertAlmostEqual(loaded.lift_y, -92.5)
+            self.assertAlmostEqual(loaded.bias_x, 6.5)
+
     def test_parse_mirror_surface_handles_85_percent_full_board(self):
         import pygame
 
@@ -207,6 +220,16 @@ class MirrorVisionTests(unittest.TestCase):
         win = MirrorWindow(1, 0.0, 214.0, 354.0, 781.0)
         parsed = parse_mirror_surface(surf, win)
         self.assertEqual(parsed.shapes[1], ((1, 1, 1), (1, 1, 1), (1, 1, 1)))
+
+
+class DragCalibrationTests(unittest.TestCase):
+    def test_load_defaults_for_non_object_json(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'cal.json'
+            for payload in ('null', '[]', '42', '"invalid"', 'true'):
+                with self.subTest(payload=payload):
+                    path.write_text(payload, encoding='utf-8')
+                    self.assertEqual(DragCalibration.load(path), DragCalibration())
 
 
 if __name__ == '__main__':

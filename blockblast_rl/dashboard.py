@@ -9,7 +9,7 @@ import tempfile
 from .environment import Action, Environment, SHAPES
 from .gui import BG, BOARD, CELL, GOLD, INK, MINT, MUTED, PALETTE, PANEL, blocks, draw_tile, pygame
 from .mirror import (
-    DragCalibration, capture_window, execute_mirror_step, find_mirror_window,
+    DragCalibration, capture_stable_state, capture_window, execute_mirror_step, find_mirror_window,
     focus_mirror_window, is_escape_pressed, parse_mirror_surface,
 )
 from .policy import EpisodePlayer, FEATURES, LinearPolicy, REWARD_SCALE
@@ -1509,13 +1509,13 @@ class SolverView:
         self.mirror_window = None
         self.mirror_state = None
         self.mirror_surf = None
-        self.mirror_cal = DragCalibration()
+        self.mirror_cal = DragCalibration.load()
         self.mirror_step_index = 0
         self.mirror_step_states = []
         self.mirror_auto = False
+        self.mirror_recovering = False
         self.mirror_watch = False
         self.mirror_cooldown = 0
-        self.mirror_mismatch_streak = 0
         self._watch_pending_sig = None
         self.mirror_status = ''
         self._mirror_tmp = tempfile.TemporaryDirectory()
@@ -1557,8 +1557,7 @@ class SolverView:
                 self.error = 'iPhone Mirroring window not found on screen. Open it first.'
                 return False
             shot_path = Path(self._mirror_tmp.name) / 'gui_board.png'
-            surf = capture_window(win, shot_path)
-            state = parse_mirror_surface(surf, win)
+            surf, state = capture_stable_state(win, shot_path, max_wait_frames=3, interval=0.18)
         except (RuntimeError, OSError, PermissionError) as exc:
             self.error = str(exc)[:90]
             return False
@@ -1673,13 +1672,25 @@ class SolverView:
         mid_path = Path(self._mirror_tmp.name) / 'gui_mid.png'
         try:
             focus_mirror_window(self.mirror_window)
-            self.mirror_surf = capture_window(self.mirror_window, shot_path)
-            self.mirror_state = parse_mirror_surface(self.mirror_surf, self.mirror_window)
+            self.mirror_surf, self.mirror_state = capture_stable_state(self.mirror_window, shot_path)
             ok, new_surf, new_state, msg, ver = execute_mirror_step(
                 self.mirror_window, self.mirror_state, self.mirror_surf, step,
                 self.mirror_cal, shot_path, mid_path,
             )
-        except (RuntimeError, OSError, PermissionError) as exc:
+        except PermissionError as exc:
+            self.mirror_auto = False
+            self.mirror_recovering = False
+            self.mirror_step_states[self.mirror_step_index] = 'failed'
+            self.mirror_status = ' '.join(str(exc).split())
+            if 'macOS Accessibility permission' in self.mirror_status:
+                self.mirror_status = (
+                    'Enable macOS Accessibility for your terminal/app in System Settings → Privacy & Security → Accessibility.'
+                )
+            return False
+        except (RuntimeError, OSError) as exc:
+            if self.mirror_auto:
+                self.wait_for_mirror_capture(str(exc))
+                return False
             self.mirror_step_states[self.mirror_step_index] = 'failed'
             self.mirror_status = f'Step {self.mirror_step_index + 1} error: {str(exc)[:70]}'
             self.mirror_auto = False
@@ -1688,9 +1699,10 @@ class SolverView:
         self.mirror_surf, self.mirror_state = new_surf, new_state
         if ok:
             if ver is not None and not ver.matched:
-                self.mirror_mismatch_streak += 1
-                # Reality board diverged from expected board -> NEVER play stale Step 2/3!
-                # Immediately re-populate & re-solve from the true reality board.
+                if self.mirror_auto:
+                    self.wait_for_mirror_capture('Shifted drop; checking the real board')
+                    return False
+                # Manual Run Step also needs a new plan after a verified shift.
                 self.board = [list(row) for row in new_state.board]
                 self.figures = [[[0] * 5 for _ in range(5)] for _ in range(3)]
                 for idx, sh in enumerate(new_state.shapes):
@@ -1699,31 +1711,41 @@ class SolverView:
                             for c, bit in enumerate(row[:5]):
                                 self.figures[idx][r][c] = 1 if bit else 0
                 if any(new_state.shapes):
-                    was_auto = self.mirror_auto
                     self.run_solve(keep_mirror=True)
-                    if self.mirror_mismatch_streak >= 2:
-                        self.mirror_auto = False
-                        self.mirror_status = f'PAUSED ({ver.kind}): {msg} — inspect board/tiles!'
-                    else:
-                        self.mirror_auto = was_auto
-                        self.mirror_status = f'Check: {msg}'
+                    self.mirror_status = 'Shift verified; re-solved from the captured board.'
                 else:
                     self.mirror_step_states[self.mirror_step_index] = 'done'
                     self.mirror_step_index += 1
                     self.mirror_status = f'Check: {msg}'
                 return True
-            self.mirror_mismatch_streak = 0
             self.mirror_step_states[self.mirror_step_index] = 'done'
             self.mirror_step_index += 1
             if self.mirror_step_index >= len(self.result.steps):
-                self.mirror_status = f'All {len(self.result.steps)} step(s) verified exact! Click Capture Next Round.'
+                self.mirror_status = f'All {len(self.result.steps)} step(s) verified exact! Capturing next round...'
             else:
                 self.mirror_status = f'Step {self.mirror_step_index} verified exact! Ready for Step {self.mirror_step_index + 1}.'
             return True
+
+        # User explicitly aborted (Esc or mouse takeover) -> stop Auto Mirror immediately.
+        if msg.startswith('ABORTED:'):
+            self.mirror_step_states[self.mirror_step_index] = 'failed'
+            self.mirror_status = msg
+            self.mirror_auto = False
+            return False
+
+        if self.mirror_auto:
+            self.wait_for_mirror_capture(msg)
+            return False
+
         self.mirror_step_states[self.mirror_step_index] = 'failed'
         self.mirror_status = f'Step {self.mirror_step_index + 1} did not land ({msg}). Retry before next step.'
         self.mirror_auto = False
         return False
+
+    def wait_for_mirror_capture(self, reason):
+        self.mirror_recovering = True
+        self.mirror_cooldown = 1000
+        self.mirror_status = f'Re-capturing: {reason[:74]} · Esc to stop'
 
     def selected_policy(self):
         if self.model_index < len(self.models):
@@ -1795,6 +1817,7 @@ class SolverView:
                     self.app.open_menu()
                 return True
             if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                self.mirror_auto = False
                 if self.mode == 'edit':
                     self.run_solve()
                 else:
@@ -1855,6 +1878,7 @@ class SolverView:
                     self.execute_next_mirror_step()
                 elif self.result_buttons['auto'].collidepoint(pos):
                     self.mirror_auto = not self.mirror_auto
+                    self.mirror_recovering = self.mirror_auto
                     self.mirror_cooldown = 0
                 elif self.result_buttons['recapture'].collidepoint(pos):
                     self.capture_from_iphone(auto_solve=True)
@@ -1869,8 +1893,10 @@ class SolverView:
                     self.app.open_menu()
             else:
                 if self.cooked_buttons['edit'].collidepoint(pos):
+                    self.mirror_auto = False
                     self.mode = 'edit'
                 elif self.cooked_buttons['clear'].collidepoint(pos):
+                    self.mirror_auto = False
                     self.clear_all()
                     self.mode = 'edit'
                     self.result = None
@@ -1879,8 +1905,6 @@ class SolverView:
         return True
 
     def tick(self, elapsed):
-        if self.mode != 'result':
-            return
         if self.mirror_auto:
             if is_escape_pressed():
                 self.mirror_auto = False
@@ -1889,16 +1913,20 @@ class SolverView:
             self.mirror_cooldown -= elapsed
             if self.mirror_cooldown > 0:
                 return
-            if self.result and self.result.solvable:
-                if self.mirror_step_index < len(self.result.steps):
-                    if self.execute_next_mirror_step():
-                        self.mirror_cooldown = 450
+            if (self.mirror_recovering or self.mode != 'result' or not self.result
+                    or not self.result.solvable or self.mirror_step_index >= len(self.result.steps)):
+                captured = self.capture_from_iphone(auto_solve=True)
+                self.mirror_auto = True  # Manual capture resets the toggle; this is an automatic capture.
+                if captured and self.result and self.result.solvable:
+                    self.mirror_recovering = False
+                    self.mirror_cooldown = 450
+                    self.mirror_status = 'Fresh board and tray solved. Continuing Auto Mirror.'
                 else:
-                    if self.capture_from_iphone(auto_solve=True) and self.result and self.result.solvable:
-                        self.mirror_auto = True
-                        self.mirror_cooldown = 600
-                    else:
-                        self.mirror_auto = False
+                    self.wait_for_mirror_capture('Waiting for a readable board and solvable tray')
+            elif self.execute_next_mirror_step():
+                self.mirror_cooldown = 450
+            return
+        if self.mode != 'result':
             return
         # Co-pilot Live Watch: when Auto is OFF, poll iPhone every ~550ms to verify manual drags!
         if self.mirror_watch and self.mirror_window is not None:
@@ -1915,6 +1943,9 @@ class SolverView:
             self._draw_steps(screen, fonts)
         else:
             self._draw_cooked(screen, fonts)
+        if self.mirror_auto and (self.mode != 'result' or not self.result or not self.result.solvable):
+            draw_text(screen, fonts['small'], 'Auto Mirror is waiting for a playable board. Esc to stop.',
+                      SIZE[0] // 2, SIZE[1] - 24, GOLD, center=True)
 
     def _draw_edit(self, screen, fonts):
         mouse = pygame.mouse.get_pos()
@@ -2040,8 +2071,8 @@ class SolverView:
                       cx, board_y + board_px + 14, MUTED, center=True)
 
         footer = (
-            'AUTO MIRROR RUNNING — press Esc or move mouse to stop immediately'
-            if self.mirror_auto else
+            self.mirror_status if self.mirror_auto and self.mirror_recovering else
+            'AUTO MIRROR RUNNING — press Esc or move mouse to stop immediately' if self.mirror_auto else
             (self.mirror_status or 'Orange = placed piece  ·  Blue = existing blocks  ·  Gold outline = cleared line(s)')
         )
         draw_text(screen, fonts['small'], footer[:112], SIZE[0] // 2, 528,

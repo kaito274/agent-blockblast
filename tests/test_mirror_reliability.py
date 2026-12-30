@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from blockblast_rl import mirror
 
@@ -66,3 +68,62 @@ class MirrorReliabilityTests(unittest.TestCase):
         pygame.draw.rect(surf, (230, 230, 230), (100, 1340, 508, 70))  # Ad below tray.
         result = mirror.parse_mirror_surface(surf, mirror.MirrorWindow(1, 0, 0, 354, 781))
         self.assertEqual(result.shapes, (None, ((1,), (1,), (1,)), None))
+
+    def setUp(self):
+        self.before = tuple((0,) * 8 for _ in range(8))
+        self.shape = ((1,),)
+        self.state = self.parsed(self.before, self.shape)
+        self.step = SimpleNamespace(figure_index=0, row=0, col=0, shape=self.shape,
+                                    board_before=0, board_after=1, board_placed=1, lines_cleared=0)
+
+    def parsed(self, board, shape):
+        return SimpleNamespace(board=board, shapes=(shape, self.shape, None),
+                               slot_centers=((40, 200), (100, 200), None), board_rect_px=(0, 0, 319, 319),
+                               scale_x=1, scale_y=1)
+
+    def test_unstable_capture_is_not_returned_as_reality(self):
+        with (patch.object(mirror, 'capture_window'), patch.object(mirror.time, 'sleep'),
+              patch.object(mirror, 'parse_mirror_surface', side_effect=[self.state, self.parsed(self.before, None), self.state])):
+            with self.assertRaisesRegex(RuntimeError, 'stabilize'):
+                mirror.capture_stable_state(None, None, max_wait_frames=3)
+
+    def test_stale_plan_does_not_drag(self):
+        self.step.board_before = 8
+        with patch.object(mirror, 'drag_piece_closed_loop') as drag, patch.object(mirror, 'check_user_abort', side_effect=mirror.MirrorAborted('test')):
+            ok, _, _, status, _ = mirror.execute_mirror_step(None, self.state, None, self.step, mirror.DragCalibration(), None, None)
+        self.assertFalse(ok)
+        self.assertIn('STALE', status)
+        drag.assert_not_called()
+
+    def test_expected_board_alone_does_not_verify_unconsumed_piece(self):
+        board = ((1,) + (0,) * 7,) + self.before[1:]
+        after = self.parsed(board, self.shape)
+        with (patch.object(mirror, 'drag_piece_closed_loop') as drag, patch.object(mirror, 'check_user_abort'),
+              patch.object(mirror, 'capture_stable_state', return_value=(None, after)), patch.object(mirror.time, 'sleep'),
+              patch.object(mirror.DragCalibration, 'save') as save):
+            ok, _, _, status, _ = mirror.execute_mirror_step(None, self.state, None, self.step, mirror.DragCalibration(), None, None)
+        self.assertFalse(ok)
+        self.assertIn('UNCERTAIN', status)
+        self.assertEqual(drag.call_count, 1)
+        save.assert_not_called()
+
+    def test_long_drag_limits_first_pointer_jump(self):
+        with (patch.object(mirror, '_post_mouse') as post, patch.object(mirror, 'check_user_abort'),
+              patch.object(mirror.time, 'sleep') as sleep):
+            mirror._drag_step_to(None, 0, 0, 0, 240, steps=10, duration=0.12)
+        self.assertLessEqual(max(abs(call.kwargs['dy']) for call in post.call_args_list), 12)
+        self.assertGreaterEqual(sum(call.args[0] for call in sleep.call_args_list), 0.6)
+        self.assertEqual(post.call_args.args[-1], 240)
+
+    def test_verified_rightward_shift_moves_next_target_left_by_small_amount(self):
+        board = ((0, 1) + (0,) * 6,) + self.before[1:]
+        after = self.parsed(board, None)
+        cal = mirror.DragCalibration()
+        with (patch.object(mirror, 'drag_piece_closed_loop'), patch.object(mirror, 'check_user_abort'),
+              patch.object(mirror, 'capture_stable_state', return_value=(None, after)), patch.object(mirror.time, 'sleep'),
+              patch.object(cal, 'save')):
+            ok, _, _, _, verification = mirror.execute_mirror_step(None, self.state, None, self.step, cal, None, None)
+        self.assertTrue(ok)  # A real placement occurred, so replan instead of retrying it.
+        self.assertEqual(verification.shift, (0, 1))
+        self.assertGreater(cal.bias_x, 0)
+        self.assertLessEqual(cal.bias_x, 5)
