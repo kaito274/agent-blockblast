@@ -229,6 +229,39 @@ def detect_board_rect(surf, bg=None):
     if y1 is None:
         raise RuntimeError('Could not detect the bottom edge of the 8x8 board.')
     y0 = max(0, y1 - board_size)
+
+    # A bright decorative frame and its shadow also differ from the phone
+    # background. Look inside those coarse bounds for the shared transition
+    # from a bright rim to the darker playfield, not individual tile bevels.
+    margin = max(1, round(board_size * 0.045))
+    sample_x = range(x0 + 2 * margin, x1 - 2 * margin, 4)
+    sample_y = range(y0 + 2 * margin, y1 - 2 * margin, 4)
+
+    def inner_edge(candidates, across, vertical, entering):
+        best_pos, best_jump = None, 80
+        for p in candidates:
+            jumps = []
+            for q in across:
+                a, b = ((p - 1, q), (p, q)) if vertical else ((q, p - 1), (q, p))
+                jump = sum(surf.get_at(a)[:3]) - sum(surf.get_at(b)[:3])
+                jumps.append(jump if entering else -jump)
+            jumps.sort()
+            if jumps and jumps[len(jumps) // 2] > best_jump:
+                best_pos, best_jump = p, jumps[len(jumps) // 2]
+        return best_pos
+
+    # The coarse bounds are inclusive, and a transition at p compares p - 1 to p.
+    left = inner_edge(range(max(1, x0), min(w, x0 + margin + 1)), sample_y, True, True)
+    right = inner_edge(range(max(1, x1 - margin + 1), min(w, x1 + 2)), sample_y, True, False)
+    bottom = inner_edge(range(y1 - margin + 1, y1 + 1), sample_x, False, False)
+    if left is not None and right is not None and bottom is not None:
+        # Only use the inset if the top rim independently confirms a square.
+        square_top = bottom - (right - left)
+        tolerance = max(2, round(board_size * 0.01))
+        top = inner_edge(range(max(1, square_top - tolerance), square_top + tolerance + 1),
+                         sample_x, False, True)
+        if top is not None:
+            return left, top, right - 1, bottom - 1
     return x0, y0, x1, y1
 
 
